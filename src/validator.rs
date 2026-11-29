@@ -224,9 +224,10 @@ impl SimpleImageCaptchaValidator {
             return false;
         }
         nonces.iter().enumerate().all(|(index, nonce)| {
-            nonce
-                .parse::<u64>()
-                .is_ok_and(|nonce| pow_verify(token, index, nonce, salt_len, difficulty))
+            !nonce.is_empty()
+                && nonce
+                    .parse::<u64>()
+                    .is_ok_and(|nonce| pow_verify(token, index, nonce, salt_len, difficulty))
         })
     }
 }

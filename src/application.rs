@@ -70,30 +70,64 @@ impl CaptchaApplication {
         &self,
         mut param: GenerateParam,
     ) -> ApiResponse<CaptchaResponse> {
+        if param.captcha_type.trim().is_empty() {
+            param.captcha_type = captcha_type::SLIDER.to_owned();
+        }
         param.captcha_type = param.captcha_type.to_ascii_uppercase();
-        match self.generate_inner(&param) {
+        match self.generate_inner(&mut param) {
             Ok(response) => response,
             Err(error) => ApiResponse::message(response_code::INTERNAL_ERROR, error.to_string()),
         }
     }
 
-    fn generate_inner(&self, param: &GenerateParam) -> Result<ApiResponse<CaptchaResponse>> {
+    fn generate_inner(&self, param: &mut GenerateParam) -> Result<ApiResponse<CaptchaResponse>> {
         if let Some(response) = self.interceptor.before_generate(param)? {
             return Ok(response);
         }
-        let id = format!("{}_{}", param.captcha_type, uuid::Uuid::new_v4().simple());
-        let info = self.generator.generate(param)?;
-        let mut valid_data = self.validator.generate_image_captcha_valid_data(&info)?;
-        valid_data.insert("_id", id.clone());
-        let key = cache_key(&self.config.prefix, &id)?;
-        self.cache.set(
-            &key,
-            valid_data,
-            self.config.expire_for(&param.captcha_type),
-        )?;
-        let response_data = info.response(id);
+        let id = param
+            .id
+            .clone()
+            .or_else(|| param.extra_string("_id"))
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| {
+                let id = format!("{}_{}", param.captcha_type, uuid::Uuid::new_v4().simple());
+                id
+            });
+        param.id = Some(id.clone());
+        let (mut info, generated_by_interceptor) =
+            match self.interceptor.before_generate_image(param)? {
+                Some(info) => (info, true),
+                None => (self.generator.generate(param)?, false),
+            };
+        if !generated_by_interceptor {
+            self.interceptor
+                .before_wrap_image_captcha_info(param, &mut info)?;
+            if let Some(tolerant) = param
+                .extra("tolerant")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|value| value.is_finite())
+            {
+                info.tolerant = Some(tolerant as f32);
+            }
+            self.interceptor.after_generate_image(param, &info)?;
+        }
+        let response = if let Some(response) = self.interceptor.before_generate_valid_data(&info)? {
+            response
+        } else {
+            let mut valid_data = self.validator.generate_image_captcha_valid_data(&info)?;
+            valid_data.insert("_id", id.clone());
+            self.interceptor
+                .after_generate_valid_data(&info, &mut valid_data)?;
+            let key = cache_key(&self.config.prefix, &id)?;
+            self.cache.set(
+                &key,
+                valid_data,
+                self.config.expire_for(&param.captcha_type),
+            )?;
+            ApiResponse::success(info.response(id.clone()))
+        };
+        let response_data = response.data.clone().unwrap_or_else(|| info.response(id));
         self.interceptor.after_generate(&info, &response_data)?;
-        let response = ApiResponse::success(response_data);
         Ok(response)
     }
 
@@ -154,6 +188,7 @@ impl CaptchaApplication {
             ));
         };
         let basic = self.validator.valid(track, &mut valid_data);
+        let valid_json = serde_json::to_value(&valid_data)?;
         if let Some(response) =
             self.interceptor
                 .after_valid(&captcha_type, &match_param, &valid_json, &basic)?
@@ -164,7 +199,9 @@ impl CaptchaApplication {
     }
 
     pub fn captcha_type_by_id(id: &str) -> Option<&str> {
-        id.split('_').next()
+        let mut parts = id.split('_');
+        let captcha_type = parts.next()?;
+        parts.next().map(|_| captcha_type)
     }
 
     pub fn config(&self) -> &CaptchaConfig {
@@ -235,7 +272,7 @@ impl CaptchaApplicationBuilder {
     }
 
     pub fn add_default_templates(&self) -> Result<()> {
-        let base = "tianai-captcha/tianai-captcha/src/main/resources/META-INF/cut-image/template";
+        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cut-image/template");
         let slider_one = ResourceMap::new(Some("default".to_owned()))
             .with(
                 ACTIVE_IMAGE,

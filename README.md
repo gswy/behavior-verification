@@ -4,7 +4,7 @@
 
 本包负责验证码核心算法和验证状态管理。调用者只需要把客户端采集到的轨迹或 POW nonce 转换为 `ImageCaptchaTrack`，再调用验证 API。
 
-Java 参考源码位于 [`tianai-captcha/`](./tianai-captcha/)。Rust 公共入口位于 [`src/lib.rs`](./src/lib.rs)。
+Rust 公共入口位于 [`src/lib.rs`](./src/lib.rs)。算法依据 tianai-captcha 1.5.6 的后端实现迁移。
 
 ## 已实现能力
 
@@ -41,7 +41,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 ## 最小示例
 
-验证码生成需要背景资源。下面的示例使用仓库中随 Java 参考项目提供的图片和模板，运行目录需要是本仓库根目录。
+验证码生成需要背景资源。下面的示例使用仓库内置图片和模板资源。
 
 ```rust
 use captcha::{CaptchaApplication, Resource};
@@ -57,8 +57,7 @@ fn main() -> captcha::Result<()> {
     builder.add_default_templates()?;
 
     // 背景资源可以按验证码类型分别配置。
-    let background =
-        "tianai-captcha/tianai-captcha/src/main/resources/META-INF/cut-image/resource/1.jpg";
+    let background = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cut-image/resource/1.jpg");
     builder.add_resource(captcha_type::SLIDER, Resource::new("classpath", background))?;
     builder.add_resource(captcha_type::ROTATE, Resource::new("classpath", background))?;
     builder.add_resource(captcha_type::CONCAT, Resource::new("classpath", background))?;
@@ -432,7 +431,7 @@ let application = CaptchaApplication::builder()
 | `4001` | 基础校验失败 |
 | `50001` | 基础行为轨迹检查失败 |
 
-## 测试和参考实现
+## 测试
 
 当前集成测试覆盖以下流程。
 
@@ -448,15 +447,8 @@ cargo test
 
 迁移规则、Java 类到 Rust 模块的对应关系和算法不变量见 [`AGENTS.md`](./AGENTS.md)。
 
-参考资料如下。
-
-- [tianai-captcha 官方仓库](https://gitee.com/dromara/tianai-captcha)
-- [官方中文说明](./tianai-captcha/readme.md)
-- [官方英文说明](./tianai-captcha/README_EN.md)
-- [官方在线文档](http://doc.captcha.tianai.cloud)
-- [本地 Java 核心源码](./tianai-captcha/tianai-captcha/src/main/java)
-- [本地 Web SDK](./tianai-captcha/tianai-captcha-web-sdk/src)
+参考实现为 [tianai-captcha 1.5.6](https://gitee.com/dromara/tianai-captcha)。
 
 ## 许可证与致谢
 
-Java 参考目录包含 Apache License 2.0 文本。分发基于该参考实现的衍生代码时，需要保留原项目的许可证和归属信息。Rust 实现的许可证需要在项目准备发布时单独确定。
+本项目包含基于 tianai-captcha 1.5.6 迁移的代码和资源。分发时需要保留原项目的许可证和归属信息，许可证文本见 [`LICENSE`](./LICENSE)。

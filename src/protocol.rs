@@ -64,6 +64,7 @@ impl<T> ApiResponse<T> {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct GenerateParam {
     #[serde(rename = "backgroundFormatName")]
     pub background_format_name: String,
@@ -72,6 +73,8 @@ pub struct GenerateParam {
     pub obfuscate: bool,
     #[serde(rename = "type")]
     pub captcha_type: String,
+    #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "backgroundImageTag", skip_serializing_if = "Option::is_none")]
     pub background_image_tag: Option<String>,
     #[serde(rename = "templateImageTag", skip_serializing_if = "Option::is_none")]
@@ -87,6 +90,7 @@ impl Default for GenerateParam {
             template_format_name: "png".to_owned(),
             obfuscate: false,
             captcha_type: captcha_type::SLIDER.to_owned(),
+            id: None,
             background_image_tag: None,
             template_image_tag: None,
             extra: BTreeMap::new(),
@@ -112,6 +116,10 @@ impl GenerateParam {
 
     pub fn set_type(&mut self, captcha_type: impl Into<String>) {
         self.captcha_type = captcha_type.into();
+    }
+
+    pub fn set_id(&mut self, id: impl Into<String>) {
+        self.id = Some(id.into());
     }
 
     pub fn set_background_image_tag(&mut self, tag: impl Into<String>) {
@@ -150,6 +158,11 @@ pub struct GenerateParamBuilder {
 impl GenerateParamBuilder {
     pub fn captcha_type(mut self, captcha_type: impl Into<String>) -> Self {
         self.value.captcha_type = captcha_type.into();
+        self
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.value.id = Some(id.into());
         self
     }
 

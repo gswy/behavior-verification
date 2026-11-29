@@ -1,13 +1,84 @@
 use captcha::application::CaptchaApplication;
 use captcha::cache::{CacheStore, cache_key};
+use captcha::generator::ImageCaptchaInfo;
+use captcha::interceptor::CaptchaInterceptor;
 use captcha::protocol::{GenerateParam, ImageCaptchaTrack, TrackPoint, captcha_type};
 use captcha::resource::Resource;
 use captcha::validator::pow_prng_hex;
 use serde_json::json;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const BACKGROUND: &str =
-    "tianai-captcha/tianai-captcha/src/main/resources/META-INF/cut-image/resource/1.jpg";
+struct OrderInterceptor {
+    order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl CaptchaInterceptor for OrderInterceptor {
+    fn before_generate(
+        &self,
+        _param: &GenerateParam,
+    ) -> captcha::Result<Option<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>> {
+        self.order.lock().unwrap().push("before_generate");
+        Ok(None)
+    }
+
+    fn before_generate_image(
+        &self,
+        _param: &GenerateParam,
+    ) -> captcha::Result<Option<ImageCaptchaInfo>> {
+        self.order.lock().unwrap().push("before_generate_image");
+        Ok(None)
+    }
+
+    fn before_wrap_image_captcha_info(
+        &self,
+        _param: &GenerateParam,
+        _info: &mut ImageCaptchaInfo,
+    ) -> captcha::Result<()> {
+        self.order.lock().unwrap().push("before_wrap");
+        Ok(())
+    }
+
+    fn after_generate_image(
+        &self,
+        _param: &GenerateParam,
+        _info: &ImageCaptchaInfo,
+    ) -> captcha::Result<()> {
+        self.order.lock().unwrap().push("after_generate_image");
+        Ok(())
+    }
+
+    fn before_generate_valid_data(
+        &self,
+        _info: &ImageCaptchaInfo,
+    ) -> captcha::Result<Option<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>> {
+        self.order.lock().unwrap().push("before_valid_data");
+        Ok(None)
+    }
+
+    fn after_generate_valid_data(
+        &self,
+        _info: &ImageCaptchaInfo,
+        _valid_data: &mut captcha::protocol::ValidationData,
+    ) -> captcha::Result<()> {
+        self.order.lock().unwrap().push("after_valid_data");
+        Ok(())
+    }
+
+    fn after_generate(
+        &self,
+        _info: &ImageCaptchaInfo,
+        _response: &captcha::protocol::CaptchaResponse,
+    ) -> captcha::Result<()> {
+        self.order.lock().unwrap().push("after_generate");
+        Ok(())
+    }
+}
+
+const BACKGROUND: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/cut-image/resource/1.jpg"
+);
 
 fn application() -> CaptchaApplication {
     let builder = CaptchaApplication::builder()
@@ -142,6 +213,54 @@ fn slider_obfuscation_generates() {
         .build();
     let response = app.generate_captcha_with_param(param);
     assert!(response.is_success(), "{}", response.msg);
+}
+
+#[test]
+fn caller_supplied_id_is_used_and_consumed_once() {
+    let app = application();
+    let param = GenerateParam::builder()
+        .captcha_type(captcha_type::POW)
+        .id("custom-token")
+        .build();
+    let response = app.generate_captcha_with_param(param);
+    assert!(response.is_success(), "{}", response.msg);
+    assert_eq!(response.data.unwrap().id, "custom-token");
+}
+
+#[test]
+fn empty_type_uses_slider_and_type_parser_requires_separator() {
+    assert_eq!(CaptchaApplication::captcha_type_by_id("SLIDER"), None);
+    assert_eq!(
+        CaptchaApplication::captcha_type_by_id("SLIDER_token"),
+        Some("SLIDER")
+    );
+    let app = application();
+    let response = app.generate_captcha_type("");
+    assert!(response.is_success(), "{}", response.msg);
+    assert_eq!(response.data.unwrap().captcha_type, captcha_type::SLIDER);
+}
+
+#[test]
+fn generation_interceptors_run_in_reference_order() {
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let app = CaptchaApplication::builder()
+        .interceptor(Arc::new(OrderInterceptor {
+            order: order.clone(),
+        }))
+        .build();
+    assert!(app.generate_captcha_type(captcha_type::POW).is_success());
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "before_generate",
+            "before_generate_image",
+            "before_wrap",
+            "after_generate_image",
+            "before_valid_data",
+            "after_valid_data",
+            "after_generate",
+        ]
+    );
 }
 
 #[test]

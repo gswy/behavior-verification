@@ -132,6 +132,29 @@ fn checked_range(start: u32, end: u32, label: &str) -> Result<u32> {
     Ok(rand::thread_rng().gen_range(start..end))
 }
 
+fn create_obfuscate(fixed: &DynamicImage) -> DynamicImage {
+    let mut rng = rand::thread_rng();
+    let mut width = fixed.width() as i32;
+    let mut height = fixed.height() as i32;
+    let window = rng.gen_range(-3..4) * 5;
+    if rng.gen_bool(0.5) {
+        height = (height + window).max(1);
+    } else {
+        width = (width + window).max(1);
+    }
+    let mut image = imageops::resize(
+        &fixed.to_rgba8(),
+        width as u32,
+        height as u32,
+        imageops::FilterType::Triangle,
+    );
+    let alpha = rng.gen_range(0.5_f32..0.8_f32);
+    for pixel in image.pixels_mut() {
+        pixel.0[3] = (f32::from(pixel.0[3]) * alpha) as u8;
+    }
+    DynamicImage::ImageRgba8(image)
+}
+
 pub struct SliderGenerator {
     manager: Arc<ImageCaptchaResourceManager>,
 }
@@ -168,25 +191,22 @@ impl ImageCaptchaGenerator for SliderGenerator {
         let cut = image::cut_image(&background, &mask, x, y)?;
         image::overlay(&mut background, &fixed, x as i64, y as i64);
         if param.obfuscate {
-            let width =
-                (fixed.width() as i64 + rand::thread_rng().gen_range(-15..16)).max(1) as u32;
-            let height =
-                (fixed.height() as i64 + rand::thread_rng().gen_range(-15..16)).max(1) as u32;
-            let obfuscate = DynamicImage::ImageRgba8(imageops::resize(
-                &fixed.to_rgba8(),
-                width,
-                height,
-                imageops::FilterType::Triangle,
-            ));
+            let obfuscate = create_obfuscate(&fixed);
+            let obfuscate_width = obfuscate.width();
             let other_x = if x + fixed.width() < background.width() / 2 {
                 checked_range(
                     x + fixed.width(),
-                    background.width().saturating_sub(width),
+                    background.width().saturating_sub(fixed.width()),
                     "obfuscation x",
                 )?
             } else {
-                checked_range(width, x.saturating_sub(width), "obfuscation x")?
+                checked_range(
+                    fixed.width(),
+                    x.saturating_sub(fixed.width()),
+                    "obfuscation x",
+                )?
             };
+            let other_x = other_x.min(background.width().saturating_sub(obfuscate_width));
             image::overlay(&mut background, &obfuscate, other_x as i64, y as i64);
         }
         let mut cut = cut;

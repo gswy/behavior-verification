@@ -2,6 +2,10 @@
 name = "captcha"
 version = "0.1.0"
 edition = "2024"
+description = "Rust implementation of the tianai-captcha backend core"
+repository = "https://github.com/gswy/captcha"
+license-file = "LICENSE"
+exclude = [".idea", "AGENTS.md"]
 
 [dependencies]
 ab_glyph = "0.2"

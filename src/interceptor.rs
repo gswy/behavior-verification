@@ -1,6 +1,8 @@
 use crate::error::Result;
 use crate::generator::ImageCaptchaInfo;
-use crate::protocol::{ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, MatchParam};
+use crate::protocol::{
+    ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, MatchParam, ValidationData,
+};
 use crate::validator::validate_basic_track;
 use serde_json::Value;
 
@@ -14,6 +16,37 @@ pub trait CaptchaInterceptor: Send + Sync {
         _param: &GenerateParam,
     ) -> Result<Option<ApiResponse<CaptchaResponse>>> {
         Ok(None)
+    }
+
+    fn before_generate_image(&self, _param: &GenerateParam) -> Result<Option<ImageCaptchaInfo>> {
+        Ok(None)
+    }
+
+    fn before_wrap_image_captcha_info(
+        &self,
+        _param: &GenerateParam,
+        _info: &mut ImageCaptchaInfo,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn after_generate_image(&self, _param: &GenerateParam, _info: &ImageCaptchaInfo) -> Result<()> {
+        Ok(())
+    }
+
+    fn before_generate_valid_data(
+        &self,
+        _info: &ImageCaptchaInfo,
+    ) -> Result<Option<ApiResponse<CaptchaResponse>>> {
+        Ok(None)
+    }
+
+    fn after_generate_valid_data(
+        &self,
+        _info: &ImageCaptchaInfo,
+        _valid_data: &mut ValidationData,
+    ) -> Result<()> {
+        Ok(())
     }
 
     fn after_generate(&self, _info: &ImageCaptchaInfo, _response: &CaptchaResponse) -> Result<()> {
@@ -92,17 +125,70 @@ impl CaptchaInterceptor for CaptchaInterceptorGroup {
         &self,
         param: &GenerateParam,
     ) -> Result<Option<ApiResponse<CaptchaResponse>>> {
+        let mut result = None;
         for interceptor in &self.interceptors {
             if let Some(response) = interceptor.before_generate(param)? {
-                return Ok(Some(response));
+                result = Some(response);
             }
         }
-        Ok(None)
+        Ok(result)
     }
 
     fn after_generate(&self, info: &ImageCaptchaInfo, response: &CaptchaResponse) -> Result<()> {
         for interceptor in &self.interceptors {
             interceptor.after_generate(info, response)?;
+        }
+        Ok(())
+    }
+
+    fn before_generate_image(&self, param: &GenerateParam) -> Result<Option<ImageCaptchaInfo>> {
+        let mut result = None;
+        for interceptor in &self.interceptors {
+            if let Some(info) = interceptor.before_generate_image(param)? {
+                result = Some(info);
+            }
+        }
+        Ok(result)
+    }
+
+    fn before_wrap_image_captcha_info(
+        &self,
+        param: &GenerateParam,
+        info: &mut ImageCaptchaInfo,
+    ) -> Result<()> {
+        for interceptor in &self.interceptors {
+            interceptor.before_wrap_image_captcha_info(param, info)?;
+        }
+        Ok(())
+    }
+
+    fn after_generate_image(&self, param: &GenerateParam, info: &ImageCaptchaInfo) -> Result<()> {
+        for interceptor in &self.interceptors {
+            interceptor.after_generate_image(param, info)?;
+        }
+        Ok(())
+    }
+
+    fn before_generate_valid_data(
+        &self,
+        info: &ImageCaptchaInfo,
+    ) -> Result<Option<ApiResponse<CaptchaResponse>>> {
+        let mut result = None;
+        for interceptor in &self.interceptors {
+            if let Some(response) = interceptor.before_generate_valid_data(info)? {
+                result = Some(response);
+            }
+        }
+        Ok(result)
+    }
+
+    fn after_generate_valid_data(
+        &self,
+        info: &ImageCaptchaInfo,
+        valid_data: &mut ValidationData,
+    ) -> Result<()> {
+        for interceptor in &self.interceptors {
+            interceptor.after_generate_valid_data(info, valid_data)?;
         }
         Ok(())
     }
@@ -113,14 +199,15 @@ impl CaptchaInterceptor for CaptchaInterceptorGroup {
         match_param: &MatchParam,
         valid_data: &Value,
     ) -> Result<Option<ApiResponse<()>>> {
+        let mut result = None;
         for interceptor in &self.interceptors {
             if let Some(response) =
                 interceptor.before_valid(captcha_type, match_param, valid_data)?
             {
-                return Ok(Some(response));
+                result = Some(response);
             }
         }
-        Ok(None)
+        Ok(result)
     }
 
     fn after_valid(

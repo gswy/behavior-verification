@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub const DEFAULT_TAG: &str = "default";
 pub const ACTIVE_IMAGE: &str = "active.png";
@@ -259,13 +260,25 @@ impl UrlResourceProvider {
     pub fn new(client: reqwest::blocking::Client) -> Self {
         Self { client }
     }
+
+    pub fn with_timeout(timeout: Duration) -> Result<Self> {
+        let client = reqwest::blocking::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| {
+                CaptchaError::Resource(format!("failed to build URL client: {error}"))
+            })?;
+        Ok(Self { client })
+    }
 }
 
 impl Default for UrlResourceProvider {
     fn default() -> Self {
-        Self {
-            client: reqwest::blocking::Client::new(),
-        }
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        Self { client }
     }
 }
 
@@ -302,13 +315,12 @@ impl ClassPathResourceProvider {
     }
 
     fn path(&self, resource: &Resource) -> PathBuf {
-        let data = resource.data.strip_prefix('/').unwrap_or(&resource.data);
-        let direct = Path::new(data);
-        if direct.exists() {
-            direct.to_path_buf()
-        } else {
-            self.root.join(data)
+        let direct = Path::new(&resource.data);
+        if direct.is_absolute() || direct.exists() {
+            return direct.to_path_buf();
         }
+        self.root
+            .join(resource.data.strip_prefix('/').unwrap_or(&resource.data))
     }
 }
 

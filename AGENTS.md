@@ -1,18 +1,16 @@
 # AGENTS.md
 
-本文档指导后续开发者和代码代理把 `tianai-captcha` Java 参考实现迁移为 Rust。仓库根目录的 Rust crate 是目标实现，`tianai-captcha/` 是随项目保存的参考源码和前端协议。
+本文档指导后续开发者和代码代理把 `tianai-captcha` Java 后端参考实现迁移为 Rust。仓库根目录的 Rust crate 是目标实现，参考源码来自官方 1.5.6 版本。
 
 ## 参考基线
 
 - 参考项目为 `tianai-captcha` 1.5.6。
 - 官方仓库为 <https://gitee.com/dromara/tianai-captcha>。
-- Java 核心源码位于 `tianai-captcha/tianai-captcha/src/main/java`。
-- Spring Boot 适配位于 `tianai-captcha/tianai-captcha-springboot-starter`。
-- 前端交互和 JSON 字段位于 `tianai-captcha/tianai-captcha-web-sdk/src`。
-- 默认模板和背景图位于 `tianai-captcha/tianai-captcha/src/main/resources/META-INF/cut-image`。
-- 参考目录的许可证文件是 `tianai-captcha/LICENSE`，当前内容为 Apache License 2.0。保留参考实现的版权和许可证信息。
+- Java 核心源码和 Spring Boot 适配来自官方仓库。
+- 默认模板和背景图已迁移到 `assets/cut-image`。
+- 根目录 `LICENSE` 保留参考实现的 Apache License 2.0 文本和归属信息。
 
-迁移以源码行为为准。官方 README 用于确认用户可见能力和使用方式，Java 类、测试代码和 Web SDK 用于确认实际数据结构和边界行为。
+迁移以后端 Java 源码、测试代码和协议模型的实际行为为准。
 
 当前 Rust 核心实现位于 `src/`，已经覆盖协议模型、应用编排、五类验证码生成器、图片转换、本地 TTL 缓存、资源存储、classpath、文件和 URL provider、校验器及拦截器。当前工作重点是生成和验证语义，外部服务集成由调用者负责。
 
@@ -29,7 +27,7 @@
 | `interceptor` | 生成和校验生命周期钩子、上下文和拦截器组 | `interceptor`，显式上下文与顺序执行 |
 | `common` | 动态参数、响应码、类型分类、工具和异常 | `model`、`error`、`protocol`、`util` |
 | Spring Boot Starter | 自动配置、Redis 实现、二次验证 | 外部集成参考，不属于核心库 |
-| Web SDK | 交互轨迹、JSON 请求、POW worker 和显示逻辑 | Rust 服务端只保证协议，前端交互保持独立 |
+| 前端集成 | 不属于本 crate 的实现范围 | Rust 服务端只保证协议和后端校验语义 |
 
 ## 核心调用链
 
@@ -118,7 +116,7 @@ Java `DefaultImageCaptchaApplication.matching` 的行为顺序如下。
 - 盐值使用十六进制字符的 UTF-8 字节，随后拼接十进制 nonce 的 ASCII 字节，再计算 SHA-256。
 - 目标按高位 bit 前缀匹配。完整字节逐个比较，剩余 bit 使用 `0xFF << (8 - remaining_bits)` 掩码。
 - 前端提交的 nonce 数量必须等于 `count`，格式为 `nonce0-nonce1-...`。服务端应拒绝缺失、额外、非法或无法解析的 nonce。
-- Rust 端需要用固定测试向量验证 `prng_hex`、目标解析、bit 匹配和完整 `verify` 流程，确保与 Java 和 Web SDK 结果一致。
+- Rust 端需要用固定测试向量验证 `prng_hex`、目标解析、bit 匹配和完整 `verify` 流程，确保与 Java 结果一致。
 
 ## 校验器规则
 
@@ -258,7 +256,7 @@ src/
 - 滑块、旋转、拼接和点选的正确值、边界值、容错值和错误值
 - 校验数据的 TTL、过期、一次性消费和并发竞争
 - 拦截器顺序、提前返回、嵌套组和上下文传递
-- POW 固定向量及 Java、Rust、Web SDK 三方结果一致性
+- POW 固定向量及 Java、Rust 双方结果一致性
 - JSON 请求和响应与 `tianai-captcha-web-sdk` 字段一致
 
 测试不应依赖网络 URL、当前时间或系统随机结果。网络 provider、时间源和随机源应使用测试替身。涉及图片的测试应使用仓库内稳定资源，或比较确定的尺寸、像素和编码结果。
