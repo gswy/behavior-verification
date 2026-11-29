@@ -145,10 +145,11 @@ Java `DefaultImageCaptchaApplication.matching` 的行为顺序如下。
 参考实现内置三个 provider。
 
 - `classpath` 从程序资源目录读取。
+- `embedded` 从编译期嵌入的资源读取，内置模板、字体和示例背景使用该 provider。
 - `file` 从文件系统读取。
 - `URL` 从 URL 打开输入流。
 
-Rust 版本应把资源定位和资源解码分开。资源提供者负责字节流，图片模块负责解码为图像，字体模块负责解析为字体对象。网络 URL provider 应使用可注入的客户端和超时配置。
+Rust 版本应把资源定位和资源解码分开。资源提供者负责字节流，图片模块负责解码为图像，字体模块负责解析为字体对象。网络 URL provider 应使用可注入的客户端和超时配置。应用 Builder 应支持注入自定义 `ResourceProviders`。
 
 ### 图片转换
 

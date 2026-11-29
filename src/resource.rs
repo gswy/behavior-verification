@@ -289,6 +289,121 @@ impl ResourceProvider for FileResourceProvider {
     }
 }
 
+#[derive(Clone)]
+pub struct EmbeddedResourceProvider {
+    resources: Arc<HashMap<String, Arc<[u8]>>>,
+}
+
+impl EmbeddedResourceProvider {
+    pub fn new() -> Self {
+        Self {
+            resources: Arc::new(HashMap::new()),
+        }
+    }
+
+    pub fn with_resource(mut self, name: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        let resources = Arc::make_mut(&mut self.resources);
+        resources.insert(name.into(), Arc::from(bytes.into()));
+        self
+    }
+
+    fn built_in() -> Self {
+        Self::new()
+            .with_resource(
+                "assets/cut-image/resource/1.jpg",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/resource/1.jpg"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/fonts/SIMSUN.TTC",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/fonts/SIMSUN.TTC"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/slider_1/active.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/slider_1/active.png"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/slider_1/fixed.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/slider_1/fixed.png"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/slider_2/active.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/slider_2/active.png"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/slider_2/fixed.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/slider_2/fixed.png"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/rotate_1/active.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/rotate_1/active.png"
+                ))
+                .to_vec(),
+            )
+            .with_resource(
+                "assets/cut-image/template/rotate_1/fixed.png",
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/assets/cut-image/template/rotate_1/fixed.png"
+                ))
+                .to_vec(),
+            )
+    }
+}
+
+impl Default for EmbeddedResourceProvider {
+    fn default() -> Self {
+        Self::built_in()
+    }
+}
+
+impl ResourceProvider for EmbeddedResourceProvider {
+    fn name(&self) -> &str {
+        "embedded"
+    }
+
+    fn supports(&self, resource: &Resource) -> bool {
+        resource
+            .resource_type
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("embedded"))
+    }
+
+    fn read(&self, resource: &Resource) -> Result<Vec<u8>> {
+        self.resources
+            .get(&resource.data)
+            .map(|bytes| bytes.to_vec())
+            .ok_or_else(|| {
+                CaptchaError::Resource(format!("embedded resource not found: {}", resource.data))
+            })
+    }
+}
+
 pub struct ClassPathResourceProvider {
     root: PathBuf,
 }
@@ -405,6 +520,7 @@ impl ResourceProviders {
         Self {
             providers: vec![
                 Arc::new(FileResourceProvider),
+                Arc::new(EmbeddedResourceProvider::default()),
                 Arc::new(ClassPathResourceProvider::default()),
                 Arc::new(UrlResourceProvider::default()),
             ],

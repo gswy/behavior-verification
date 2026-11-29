@@ -10,7 +10,10 @@ pub mod protocol;
 pub mod resource;
 pub mod validator;
 
-pub use application::{CaptchaApplication, CaptchaApplicationBuilder, CaptchaConfig};
+pub use application::{
+    CaptchaApplication, CaptchaApplicationBuilder, CaptchaConfig, CaptchaIdGenerator,
+    UuidCaptchaIdGenerator,
+};
 pub use cache::{CacheStore, LocalCacheStore};
 pub use error::{CaptchaError, Result};
 pub use generator::{
@@ -22,5 +25,8 @@ pub use interceptor::{
     EmptyCaptchaInterceptor, InterceptorContext, InterceptorDecision, ParamCheckInterceptor,
 };
 pub use protocol::{ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, Track};
-pub use resource::{ImageCaptchaResourceManager, Resource, ResourceMap, ResourceStore};
+pub use resource::{
+    EmbeddedResourceProvider, ImageCaptchaResourceManager, Resource, ResourceMap,
+    ResourceProviders, ResourceStore,
+};
 pub use validator::{ImageCaptchaValidator, SimpleImageCaptchaValidator};

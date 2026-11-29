@@ -10,12 +10,25 @@ use crate::protocol::{
 };
 use crate::resource::{
     ACTIVE_IMAGE, FIXED_IMAGE, ImageCaptchaResourceManager, LocalMemoryResourceStore, Resource,
-    ResourceMap, ResourceStore,
+    ResourceMap, ResourceProviders, ResourceStore,
 };
 use crate::validator::{ImageCaptchaValidator, SimpleImageCaptchaValidator};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
+
+pub trait CaptchaIdGenerator: Send + Sync {
+    fn generate(&self, captcha_type: &str) -> String;
+}
+
+#[derive(Default)]
+pub struct UuidCaptchaIdGenerator;
+
+impl CaptchaIdGenerator for UuidCaptchaIdGenerator {
+    fn generate(&self, captcha_type: &str) -> String {
+        format!("{}_{}", captcha_type, uuid::Uuid::new_v4().simple())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CaptchaConfig {
@@ -49,6 +62,7 @@ pub struct CaptchaApplication {
     validator: Arc<dyn ImageCaptchaValidator>,
     cache: Arc<dyn CacheStore>,
     interceptor: Arc<dyn CaptchaInterceptor>,
+    id_generator: Arc<dyn CaptchaIdGenerator>,
     config: CaptchaConfig,
 }
 
@@ -95,10 +109,7 @@ impl CaptchaApplication {
             .clone()
             .or_else(|| param.extra_string("_id"))
             .filter(|id| !id.trim().is_empty())
-            .unwrap_or_else(|| {
-                let id = format!("{}_{}", param.captcha_type, uuid::Uuid::new_v4().simple());
-                id
-            });
+            .unwrap_or_else(|| self.id_generator.generate(&param.captcha_type));
         param.id = Some(id.clone());
         let mut context = self.interceptor.create_context();
         let (mut info, generated_by_interceptor) = match self
@@ -264,9 +275,11 @@ pub struct CaptchaApplicationBuilder {
     resource_store: Arc<dyn ResourceStore>,
     generator: Option<Arc<dyn ImageCaptchaGenerator>>,
     image_transform: Option<Arc<dyn ImageTransform>>,
+    resource_providers: Option<ResourceProviders>,
     validator: Option<Arc<dyn ImageCaptchaValidator>>,
     cache: Option<Arc<dyn CacheStore>>,
     interceptor: Option<Arc<dyn CaptchaInterceptor>>,
+    id_generator: Option<Arc<dyn CaptchaIdGenerator>>,
 }
 
 impl Default for CaptchaApplicationBuilder {
@@ -276,9 +289,11 @@ impl Default for CaptchaApplicationBuilder {
             resource_store: Arc::new(LocalMemoryResourceStore::default()),
             generator: None,
             image_transform: None,
+            resource_providers: None,
             validator: None,
             cache: None,
             interceptor: None,
+            id_generator: None,
         }
     }
 }
@@ -319,41 +334,46 @@ impl CaptchaApplicationBuilder {
         self
     }
 
+    pub fn resource_providers(mut self, providers: ResourceProviders) -> Self {
+        self.resource_providers = Some(providers);
+        self
+    }
+
     pub fn add_default_templates(&self) -> Result<()> {
-        let base = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cut-image/template");
+        let base = "assets/cut-image/template";
         let slider_one = ResourceMap::new(Some("default".to_owned()))
             .with(
                 ACTIVE_IMAGE,
-                Resource::new("classpath", format!("{base}/slider_1/active.png")),
+                Resource::new("embedded", format!("{base}/slider_1/active.png")),
             )
             .with(
                 FIXED_IMAGE,
-                Resource::new("classpath", format!("{base}/slider_1/fixed.png")),
+                Resource::new("embedded", format!("{base}/slider_1/fixed.png")),
             );
         let slider_two = ResourceMap::new(Some("default".to_owned()))
             .with(
                 ACTIVE_IMAGE,
-                Resource::new("classpath", format!("{base}/slider_2/active.png")),
+                Resource::new("embedded", format!("{base}/slider_2/active.png")),
             )
             .with(
                 FIXED_IMAGE,
-                Resource::new("classpath", format!("{base}/slider_2/fixed.png")),
+                Resource::new("embedded", format!("{base}/slider_2/fixed.png")),
             );
         let rotate = ResourceMap::new(Some("default".to_owned()))
             .with(
                 ACTIVE_IMAGE,
-                Resource::new("classpath", format!("{base}/rotate_1/active.png")),
+                Resource::new("embedded", format!("{base}/rotate_1/active.png")),
             )
             .with(
                 FIXED_IMAGE,
-                Resource::new("classpath", format!("{base}/rotate_1/fixed.png")),
+                Resource::new("embedded", format!("{base}/rotate_1/fixed.png")),
             );
         self.add_template(captcha_type::SLIDER, slider_one)?;
         self.add_template(captcha_type::SLIDER, slider_two)?;
         self.add_template(captcha_type::ROTATE, rotate)?;
         self.add_resource(
             "font",
-            Resource::new("classpath", format!("{base}/fonts/SIMSUN.TTC")),
+            Resource::new("embedded", format!("{base}/fonts/SIMSUN.TTC")),
         )?;
         Ok(())
     }
@@ -383,8 +403,18 @@ impl CaptchaApplicationBuilder {
         self
     }
 
+    pub fn id_generator(mut self, id_generator: Arc<dyn CaptchaIdGenerator>) -> Self {
+        self.id_generator = Some(id_generator);
+        self
+    }
+
     pub fn build(self) -> CaptchaApplication {
-        let manager = Arc::new(ImageCaptchaResourceManager::new(self.resource_store));
+        let manager = Arc::new(match self.resource_providers {
+            Some(providers) => {
+                ImageCaptchaResourceManager::with_providers(self.resource_store, providers)
+            }
+            None => ImageCaptchaResourceManager::new(self.resource_store),
+        });
         let generator = self.generator.unwrap_or_else(|| {
             let image_transform = self
                 .image_transform
@@ -405,6 +435,9 @@ impl CaptchaApplicationBuilder {
             interceptor: self
                 .interceptor
                 .unwrap_or_else(|| Arc::new(EmptyCaptchaInterceptor)),
+            id_generator: self
+                .id_generator
+                .unwrap_or_else(|| Arc::new(UuidCaptchaIdGenerator)),
             config: self.config,
         }
     }

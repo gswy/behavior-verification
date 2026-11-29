@@ -643,7 +643,10 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
             .collect();
         let internal_data = json!({
             "clickDefinitions": checked,
-            "clickImageCheckOrder": true,
+            "clickImageCheckOrder": param
+                .extra("click_image_check_order")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
             "percentage": format!("{};", percentages.join(";")),
         });
         let transformed = self.image_transform.transform(

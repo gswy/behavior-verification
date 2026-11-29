@@ -57,13 +57,13 @@ fn main() -> captcha::Result<()> {
     builder.add_default_templates()?;
 
     // 背景资源可以按验证码类型分别配置。
-    let background = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/cut-image/resource/1.jpg");
-    builder.add_resource(captcha_type::SLIDER, Resource::new("classpath", background))?;
-    builder.add_resource(captcha_type::ROTATE, Resource::new("classpath", background))?;
-    builder.add_resource(captcha_type::CONCAT, Resource::new("classpath", background))?;
+    let background = "assets/cut-image/resource/1.jpg";
+    builder.add_resource(captcha_type::SLIDER, Resource::new("embedded", background))?;
+    builder.add_resource(captcha_type::ROTATE, Resource::new("embedded", background))?;
+    builder.add_resource(captcha_type::CONCAT, Resource::new("embedded", background))?;
     builder.add_resource(
         captcha_type::WORD_IMAGE_CLICK,
-        Resource::new("classpath", background),
+        Resource::new("embedded", background),
     )?;
 
     let application = builder.build();
@@ -116,8 +116,22 @@ builder.add_default_templates()?;
 use captcha::Resource;
 
 let local = Resource::new("file", "/srv/captcha/background.jpg");
+let embedded = Resource::new("embedded", "assets/cut-image/resource/1.jpg");
 let classpath = Resource::new("classpath", "assets/background.jpg");
 let remote = Resource::new("URL", "https://example.com/background.jpg");
+```
+
+部署二进制时可以继续使用内置 `embedded` provider，也可以注入自己的 provider 集合。
+
+```rust
+use std::sync::Arc;
+use captcha::{EmbeddedResourceProvider, ResourceProviders};
+
+let mut providers = ResourceProviders::new();
+providers.register(Arc::new(
+    EmbeddedResourceProvider::new().with_resource("custom/background.jpg", image_bytes),
+));
+let builder = CaptchaApplication::builder().resource_providers(providers);
 ```
 
 资源标签用于二次筛选。

@@ -5,7 +5,9 @@ use captcha::interceptor::{
     CaptchaInterceptor, CaptchaInterceptorGroup, InterceptorContext, InterceptorDecision,
 };
 use captcha::protocol::{GenerateParam, ImageCaptchaTrack, TrackPoint, captcha_type};
-use captcha::resource::{LocalMemoryResourceStore, Resource, ResourceStore};
+use captcha::resource::{
+    EmbeddedResourceProvider, LocalMemoryResourceStore, Resource, ResourceProviders, ResourceStore,
+};
 use captcha::validator::pow_prng_hex;
 use captcha::{ImageTransform, ImageTransformData};
 use image::DynamicImage;
@@ -41,6 +43,14 @@ impl ImageTransform for FixedTransform {
 struct TerminatingInterceptor {
     calls: Arc<AtomicUsize>,
     saw_parent: Arc<AtomicUsize>,
+}
+
+struct FixedIdGenerator;
+
+impl captcha::CaptchaIdGenerator for FixedIdGenerator {
+    fn generate(&self, captcha_type: &str) -> String {
+        format!("{captcha_type}_fixed")
+    }
 }
 
 impl CaptchaInterceptor for TerminatingInterceptor {
@@ -126,6 +136,7 @@ const BACKGROUND: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/assets/cut-image/resource/1.jpg"
 );
+const EMBEDDED_BACKGROUND: &str = "assets/cut-image/resource/1.jpg";
 
 fn application() -> CaptchaApplication {
     let builder = CaptchaApplication::builder()
@@ -304,6 +315,31 @@ fn custom_image_transform_controls_public_image_urls() {
 }
 
 #[test]
+fn built_in_resources_work_without_source_tree_paths() {
+    let builder = CaptchaApplication::builder();
+    builder.add_default_templates().unwrap();
+    builder
+        .add_resource(
+            captcha_type::SLIDER,
+            Resource::new("embedded", EMBEDDED_BACKGROUND),
+        )
+        .unwrap();
+    let response = builder.build().generate_captcha_type(captcha_type::SLIDER);
+    assert!(response.is_success(), "{}", response.msg);
+}
+
+#[test]
+fn custom_embedded_provider_can_replace_a_resource_namespace() {
+    let mut providers = ResourceProviders::new();
+    providers.register(Arc::new(
+        EmbeddedResourceProvider::new().with_resource("custom/value", vec![1, 2, 3]),
+    ));
+    let resource = Resource::new("embedded", "custom/value");
+    let bytes = providers.read(&resource).unwrap();
+    assert_eq!(bytes, vec![1, 2, 3]);
+}
+
+#[test]
 fn caller_supplied_id_is_used_and_consumed_once() {
     let app = application();
     let param = GenerateParam::builder()
@@ -313,6 +349,15 @@ fn caller_supplied_id_is_used_and_consumed_once() {
     let response = app.generate_captcha_with_param(param);
     assert!(response.is_success(), "{}", response.msg);
     assert_eq!(response.data.unwrap().id, "custom-token");
+}
+
+#[test]
+fn id_generation_can_be_injected_for_reproducible_runs() {
+    let app = CaptchaApplication::builder()
+        .id_generator(Arc::new(FixedIdGenerator))
+        .build();
+    let response = app.generate_captcha_type(captcha_type::POW);
+    assert_eq!(response.data.unwrap().id, "POW_fixed");
 }
 
 #[test]
