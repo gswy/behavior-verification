@@ -13,10 +13,13 @@ pub mod validator;
 pub use application::{CaptchaApplication, CaptchaApplicationBuilder, CaptchaConfig};
 pub use cache::{CacheStore, LocalCacheStore};
 pub use error::{CaptchaError, Result};
-pub use generator::{ImageCaptchaGenerator, ImageCaptchaInfo, MultiImageCaptchaGenerator};
+pub use generator::{
+    Base64ImageTransform, ImageCaptchaGenerator, ImageCaptchaInfo, ImageTransform,
+    ImageTransformData, MultiImageCaptchaGenerator,
+};
 pub use interceptor::{
     BasicTrackCaptchaInterceptor, CaptchaInterceptor, CaptchaInterceptorGroup,
-    EmptyCaptchaInterceptor, ParamCheckInterceptor,
+    EmptyCaptchaInterceptor, InterceptorContext, InterceptorDecision, ParamCheckInterceptor,
 };
 pub use protocol::{ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, Track};
 pub use resource::{ImageCaptchaResourceManager, Resource, ResourceMap, ResourceStore};

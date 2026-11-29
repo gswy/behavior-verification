@@ -17,7 +17,7 @@ Rust 公共入口位于 [`src/lib.rs`](./src/lib.rs)。算法依据 tianai-captc
 | `POW` | SHA-256、盐值、难度、nonce 校验 |
 | 本地资源 | `classpath`、`file` 和 `URL` provider |
 | 本地缓存 | TTL、计数器和一次性 `get_and_remove` |
-| 扩展点 | 自定义生成器、校验器、缓存、资源存储和拦截器 |
+| 扩展点 | 自定义生成器、图片转换、校验器、缓存、资源存储和拦截器 |
 
 调用者可以在自己的服务中包装这些核心 API。当前实现重点是验证码生成、校验和一次性验证数据消费。
 
@@ -399,7 +399,9 @@ let application = CaptchaApplication::builder()
     .build();
 ```
 
-自定义分布式缓存需要实现 `CacheStore`，并保证 `get_and_remove` 是原子操作。校验失败、校验成功和过期数据都会保持一次性消费语义。
+自定义分布式缓存需要实现 `CacheStore`，并保证 `get_and_remove` 是原子操作。校验失败、校验成功和过期数据都会保持一次性消费语义。应用关闭时调用 `CaptchaApplication::close()` 释放生成器和缓存资源。
+
+图片转换可以通过 `ImageTransform` 替换 Base64 Data URL 输出。转换器可以读取生成参数、解码后的图片、资源信息和自定义数据，返回文件地址或对象存储地址。
 
 ## 拦截器
 
@@ -418,7 +420,7 @@ let application = CaptchaApplication::builder()
     .build();
 ```
 
-拦截器在生成和校验阶段执行。`BasicTrackCaptchaInterceptor` 只对滑动类验证码执行基础轨迹检查。
+拦截器在生成和校验阶段执行。`BasicTrackCaptchaInterceptor` 只对滑动类验证码执行基础轨迹检查。`CaptchaInterceptorGroup` 支持嵌套组、共享上下文和 `InterceptorDecision::Terminate`。
 
 ## 响应码
 

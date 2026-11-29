@@ -1,16 +1,63 @@
 use captcha::application::CaptchaApplication;
 use captcha::cache::{CacheStore, cache_key};
 use captcha::generator::ImageCaptchaInfo;
-use captcha::interceptor::CaptchaInterceptor;
+use captcha::interceptor::{
+    CaptchaInterceptor, CaptchaInterceptorGroup, InterceptorContext, InterceptorDecision,
+};
 use captcha::protocol::{GenerateParam, ImageCaptchaTrack, TrackPoint, captcha_type};
-use captcha::resource::Resource;
+use captcha::resource::{LocalMemoryResourceStore, Resource, ResourceStore};
 use captcha::validator::pow_prng_hex;
+use captcha::{ImageTransform, ImageTransformData};
+use image::DynamicImage;
 use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 struct OrderInterceptor {
     order: Arc<Mutex<Vec<&'static str>>>,
+}
+
+struct FixedTransform;
+
+impl ImageTransform for FixedTransform {
+    fn transform(
+        &self,
+        _param: &GenerateParam,
+        _background: Option<&DynamicImage>,
+        _template: Option<&DynamicImage>,
+        _background_resource: Option<&serde_json::Value>,
+        _template_resource: Option<&serde_json::Value>,
+        _custom_data: &serde_json::Value,
+    ) -> captcha::Result<ImageTransformData> {
+        Ok(ImageTransformData {
+            background_image: Some("https://cdn.example/background.jpg".to_owned()),
+            template_image: Some("https://cdn.example/template.png".to_owned()),
+        })
+    }
+}
+
+struct TerminatingInterceptor {
+    calls: Arc<AtomicUsize>,
+    saw_parent: Arc<AtomicUsize>,
+}
+
+impl CaptchaInterceptor for TerminatingInterceptor {
+    fn before_generate_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        _param: &GenerateParam,
+    ) -> captcha::Result<
+        InterceptorDecision<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>,
+    > {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if context.parent().is_some() {
+            self.saw_parent.fetch_add(1, Ordering::SeqCst);
+        }
+        context.set_shared("seen", true)?;
+        Ok(InterceptorDecision::Terminate)
+    }
 }
 
 impl CaptchaInterceptor for OrderInterceptor {
@@ -195,6 +242,28 @@ fn local_cache_supports_ttl_and_counter() {
 }
 
 #[test]
+fn local_cache_get_and_remove_is_atomic_under_competition() {
+    let store = Arc::new(captcha::cache::LocalCacheStore::default());
+    let mut value = captcha::protocol::ValidationData::default();
+    value.insert("value", json!(true));
+    store
+        .set("captcha:race", value, Duration::from_secs(1))
+        .unwrap();
+    let handles: Vec<_> = (0..16)
+        .map(|_| {
+            let store = store.clone();
+            thread::spawn(move || store.get_and_remove("captcha:race").unwrap().is_some())
+        })
+        .collect();
+    let consumed = handles
+        .into_iter()
+        .filter_map(|handle| handle.join().ok())
+        .filter(|consumed| *consumed)
+        .count();
+    assert_eq!(consumed, 1);
+}
+
+#[test]
 fn word_click_generates_with_bundled_font() {
     let app = application();
     let response = app.generate_captcha_type(captcha_type::WORD_IMAGE_CLICK);
@@ -213,6 +282,25 @@ fn slider_obfuscation_generates() {
         .build();
     let response = app.generate_captcha_with_param(param);
     assert!(response.is_success(), "{}", response.msg);
+}
+
+#[test]
+fn custom_image_transform_controls_public_image_urls() {
+    let builder = CaptchaApplication::builder().image_transform(Arc::new(FixedTransform));
+    builder.add_default_templates().unwrap();
+    builder
+        .add_resource(captcha_type::SLIDER, Resource::new("classpath", BACKGROUND))
+        .unwrap();
+    let response = builder.build().generate_captcha_type(captcha_type::SLIDER);
+    let data = response.data.unwrap();
+    assert_eq!(
+        data.background_image.as_deref(),
+        Some("https://cdn.example/background.jpg")
+    );
+    assert_eq!(
+        data.template_image.as_deref(),
+        Some("https://cdn.example/template.png")
+    );
 }
 
 #[test]
@@ -241,6 +329,33 @@ fn empty_type_uses_slider_and_type_parser_requires_separator() {
 }
 
 #[test]
+fn protocol_defaults_and_invalid_types_match_backend_contract() {
+    let encoded = serde_json::to_value(GenerateParam::default()).unwrap();
+    assert_eq!(encoded["type"], json!(captcha_type::SLIDER));
+    assert_eq!(encoded["backgroundFormatName"], json!("jpeg"));
+    assert_eq!(encoded["templateFormatName"], json!("png"));
+
+    let app = application();
+    let response = app.generate_captcha_type("unknown");
+    assert_eq!(response.code, 403);
+}
+
+#[test]
+fn resource_sampling_is_unique_and_reports_shortage() {
+    let store = LocalMemoryResourceStore::default();
+    store
+        .add_resource("SLIDER", Resource::new("file", "one"))
+        .unwrap();
+    store
+        .add_resource("SLIDER", Resource::new("file", "two"))
+        .unwrap();
+    let resources = store.random_resources("SLIDER", None, 2).unwrap();
+    assert_eq!(resources.len(), 2);
+    assert_ne!(resources[0].id, resources[1].id);
+    assert!(store.random_resources("SLIDER", None, 3).is_err());
+}
+
+#[test]
 fn generation_interceptors_run_in_reference_order() {
     let order = Arc::new(Mutex::new(Vec::new()));
     let app = CaptchaApplication::builder()
@@ -264,12 +379,42 @@ fn generation_interceptors_run_in_reference_order() {
 }
 
 #[test]
+fn nested_interceptor_groups_support_context_and_termination() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let saw_parent = Arc::new(AtomicUsize::new(0));
+    let mut inner = CaptchaInterceptorGroup::new("inner");
+    inner.add(TerminatingInterceptor {
+        calls: calls.clone(),
+        saw_parent: saw_parent.clone(),
+    });
+    let mut outer = CaptchaInterceptorGroup::new("outer");
+    outer.add(inner);
+    let app = CaptchaApplication::builder()
+        .interceptor(Arc::new(outer))
+        .build();
+    assert!(app.generate_captcha_type(captcha_type::POW).is_success());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(saw_parent.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn pow_generation_returns_challenge_parameters() {
     let app = application();
     let response = app.generate_captcha_type(captcha_type::POW);
     assert!(response.is_success(), "{}", response.msg);
     let data = response.data.unwrap().data.unwrap();
     assert_eq!(data["POW"], json!([4, 16, 4]));
+}
+
+#[test]
+fn pow_rejects_malformed_parameters() {
+    let app = application();
+    let param = GenerateParam::builder()
+        .captcha_type(captcha_type::POW)
+        .extra("powParam", json!([4, "16", 4]))
+        .build();
+    let response = app.generate_captcha_with_param(param);
+    assert_eq!(response.code, 403);
 }
 
 #[test]

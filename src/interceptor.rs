@@ -4,11 +4,118 @@ use crate::protocol::{
     ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, MatchParam, ValidationData,
 };
 use crate::validator::validate_basic_track;
-use serde_json::Value;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
+use std::sync::Arc;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InterceptorDecision<T> {
+    Continue,
+    Return(T),
+    Terminate,
+}
+
+#[derive(Clone, Debug)]
+pub struct InterceptorContext {
+    name: String,
+    current: Option<usize>,
+    count: usize,
+    parent: Option<Arc<InterceptorContext>>,
+    previous_return: Option<Value>,
+    shared_data: Arc<parking_lot::Mutex<Map<String, Value>>>,
+}
+
+impl InterceptorContext {
+    pub fn new(
+        name: impl Into<String>,
+        count: usize,
+        parent: Option<Arc<InterceptorContext>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            current: None,
+            count,
+            parent,
+            previous_return: None,
+            shared_data: Arc::new(parking_lot::Mutex::new(Map::new())),
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn current(&self) -> Option<usize> {
+        self.current
+    }
+
+    pub fn count(&self) -> usize {
+        self.count
+    }
+
+    pub fn parent(&self) -> Option<&Arc<InterceptorContext>> {
+        self.parent.as_ref()
+    }
+
+    pub fn previous_return<T>(&self) -> Option<T>
+    where
+        T: DeserializeOwned,
+    {
+        self.previous_return
+            .as_ref()
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    pub fn shared<T>(&self, key: &str) -> Option<T>
+    where
+        T: DeserializeOwned,
+    {
+        self.shared_data
+            .lock()
+            .get(key)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    pub fn set_shared<T>(&self, key: impl Into<String>, value: T) -> Result<()>
+    where
+        T: Serialize,
+    {
+        let value = serde_json::to_value(value)?;
+        self.shared_data.lock().insert(key.into(), value);
+        Ok(())
+    }
+
+    fn set_current(&mut self, current: usize) {
+        self.current = Some(current);
+    }
+
+    fn set_previous_return<T>(&mut self, value: &T) -> Result<()>
+    where
+        T: Serialize,
+    {
+        self.previous_return = Some(serde_json::to_value(value)?);
+        Ok(())
+    }
+
+    fn child(&self, name: impl Into<String>, count: usize) -> Self {
+        Self {
+            name: name.into(),
+            current: None,
+            count,
+            parent: Some(Arc::new(self.clone())),
+            previous_return: self.previous_return.clone(),
+            shared_data: self.shared_data.clone(),
+        }
+    }
+}
 
 pub trait CaptchaInterceptor: Send + Sync {
     fn name(&self) -> &str {
         "interceptor"
+    }
+
+    fn create_context(&self) -> InterceptorContext {
+        InterceptorContext::new(self.name(), 1, None)
     }
 
     fn before_generate(
@@ -18,8 +125,30 @@ pub trait CaptchaInterceptor: Send + Sync {
         Ok(None)
     }
 
+    fn before_generate_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        param: &GenerateParam,
+    ) -> Result<InterceptorDecision<ApiResponse<CaptchaResponse>>> {
+        Ok(match self.before_generate(param)? {
+            Some(response) => InterceptorDecision::Return(response),
+            None => InterceptorDecision::Continue,
+        })
+    }
+
     fn before_generate_image(&self, _param: &GenerateParam) -> Result<Option<ImageCaptchaInfo>> {
         Ok(None)
+    }
+
+    fn before_generate_image_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        param: &GenerateParam,
+    ) -> Result<InterceptorDecision<ImageCaptchaInfo>> {
+        Ok(match self.before_generate_image(param)? {
+            Some(info) => InterceptorDecision::Return(info),
+            None => InterceptorDecision::Continue,
+        })
     }
 
     fn before_wrap_image_captcha_info(
@@ -30,8 +159,28 @@ pub trait CaptchaInterceptor: Send + Sync {
         Ok(())
     }
 
+    fn before_wrap_image_captcha_info_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        param: &GenerateParam,
+        info: &mut ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<()>> {
+        self.before_wrap_image_captcha_info(param, info)?;
+        Ok(InterceptorDecision::Continue)
+    }
+
     fn after_generate_image(&self, _param: &GenerateParam, _info: &ImageCaptchaInfo) -> Result<()> {
         Ok(())
+    }
+
+    fn after_generate_image_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        param: &GenerateParam,
+        info: &ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<()>> {
+        self.after_generate_image(param, info)?;
+        Ok(InterceptorDecision::Continue)
     }
 
     fn before_generate_valid_data(
@@ -39,6 +188,17 @@ pub trait CaptchaInterceptor: Send + Sync {
         _info: &ImageCaptchaInfo,
     ) -> Result<Option<ApiResponse<CaptchaResponse>>> {
         Ok(None)
+    }
+
+    fn before_generate_valid_data_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<ApiResponse<CaptchaResponse>>> {
+        Ok(match self.before_generate_valid_data(info)? {
+            Some(response) => InterceptorDecision::Return(response),
+            None => InterceptorDecision::Continue,
+        })
     }
 
     fn after_generate_valid_data(
@@ -49,8 +209,28 @@ pub trait CaptchaInterceptor: Send + Sync {
         Ok(())
     }
 
+    fn after_generate_valid_data_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+        valid_data: &mut ValidationData,
+    ) -> Result<InterceptorDecision<()>> {
+        self.after_generate_valid_data(info, valid_data)?;
+        Ok(InterceptorDecision::Continue)
+    }
+
     fn after_generate(&self, _info: &ImageCaptchaInfo, _response: &CaptchaResponse) -> Result<()> {
         Ok(())
+    }
+
+    fn after_generate_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+        response: &CaptchaResponse,
+    ) -> Result<InterceptorDecision<()>> {
+        self.after_generate(info, response)?;
+        Ok(InterceptorDecision::Continue)
     }
 
     fn before_valid(
@@ -62,6 +242,21 @@ pub trait CaptchaInterceptor: Send + Sync {
         Ok(None)
     }
 
+    fn before_valid_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        captcha_type: &str,
+        match_param: &MatchParam,
+        valid_data: &Value,
+    ) -> Result<InterceptorDecision<ApiResponse<()>>> {
+        Ok(
+            match self.before_valid(captcha_type, match_param, valid_data)? {
+                Some(response) => InterceptorDecision::Return(response),
+                None => InterceptorDecision::Continue,
+            },
+        )
+    }
+
     fn after_valid(
         &self,
         _captcha_type: &str,
@@ -70,6 +265,22 @@ pub trait CaptchaInterceptor: Send + Sync {
         _basic_valid: &ApiResponse<()>,
     ) -> Result<Option<ApiResponse<()>>> {
         Ok(None)
+    }
+
+    fn after_valid_with_context(
+        &self,
+        _context: &mut InterceptorContext,
+        captcha_type: &str,
+        match_param: &MatchParam,
+        valid_data: &Value,
+        basic_valid: &ApiResponse<()>,
+    ) -> Result<InterceptorDecision<ApiResponse<()>>> {
+        Ok(
+            match self.after_valid(captcha_type, match_param, valid_data, basic_valid)? {
+                Some(response) => InterceptorDecision::Return(response),
+                None => InterceptorDecision::Continue,
+            },
+        )
     }
 }
 
@@ -119,6 +330,204 @@ impl Default for CaptchaInterceptorGroup {
 impl CaptchaInterceptor for CaptchaInterceptorGroup {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn create_context(&self) -> InterceptorContext {
+        InterceptorContext::new(self.name.clone(), self.interceptors.len(), None)
+    }
+
+    fn before_generate_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        param: &GenerateParam,
+    ) -> Result<InterceptorDecision<ApiResponse<CaptchaResponse>>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        let mut result = None;
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.before_generate_with_context(&mut child, param)? {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(response) => {
+                    child.set_previous_return(&response)?;
+                    result = Some(response);
+                }
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(result.map_or(InterceptorDecision::Continue, InterceptorDecision::Return))
+    }
+
+    fn before_generate_image_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        param: &GenerateParam,
+    ) -> Result<InterceptorDecision<ImageCaptchaInfo>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        let mut result = None;
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.before_generate_image_with_context(&mut child, param)? {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(info) => {
+                    child.set_previous_return(&info)?;
+                    result = Some(info);
+                }
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(result.map_or(InterceptorDecision::Continue, InterceptorDecision::Return))
+    }
+
+    fn before_wrap_image_captcha_info_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        param: &GenerateParam,
+        info: &mut ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<()>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor
+                .before_wrap_image_captcha_info_with_context(&mut child, param, info)?
+            {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(()) => {}
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(InterceptorDecision::Continue)
+    }
+
+    fn after_generate_image_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        param: &GenerateParam,
+        info: &ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<()>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.after_generate_image_with_context(&mut child, param, info)? {
+                InterceptorDecision::Continue | InterceptorDecision::Return(()) => {}
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(InterceptorDecision::Continue)
+    }
+
+    fn before_generate_valid_data_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+    ) -> Result<InterceptorDecision<ApiResponse<CaptchaResponse>>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        let mut result = None;
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.before_generate_valid_data_with_context(&mut child, info)? {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(response) => {
+                    child.set_previous_return(&response)?;
+                    result = Some(response);
+                }
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(result.map_or(InterceptorDecision::Continue, InterceptorDecision::Return))
+    }
+
+    fn after_generate_valid_data_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+        valid_data: &mut ValidationData,
+    ) -> Result<InterceptorDecision<()>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor
+                .after_generate_valid_data_with_context(&mut child, info, valid_data)?
+            {
+                InterceptorDecision::Continue | InterceptorDecision::Return(()) => {}
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(InterceptorDecision::Continue)
+    }
+
+    fn after_generate_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        info: &ImageCaptchaInfo,
+        response: &CaptchaResponse,
+    ) -> Result<InterceptorDecision<()>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.after_generate_with_context(&mut child, info, response)? {
+                InterceptorDecision::Continue | InterceptorDecision::Return(()) => {}
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(InterceptorDecision::Continue)
+    }
+
+    fn before_valid_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        captcha_type: &str,
+        match_param: &MatchParam,
+        valid_data: &Value,
+    ) -> Result<InterceptorDecision<ApiResponse<()>>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        let mut result = None;
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.before_valid_with_context(
+                &mut child,
+                captcha_type,
+                match_param,
+                valid_data,
+            )? {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(response) => {
+                    child.set_previous_return(&response)?;
+                    result = Some(response);
+                }
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(result.map_or(InterceptorDecision::Continue, InterceptorDecision::Return))
+    }
+
+    fn after_valid_with_context(
+        &self,
+        context: &mut InterceptorContext,
+        captcha_type: &str,
+        match_param: &MatchParam,
+        valid_data: &Value,
+        basic_valid: &ApiResponse<()>,
+    ) -> Result<InterceptorDecision<ApiResponse<()>>> {
+        let mut child = context.child(self.name.clone(), self.interceptors.len());
+        let mut result = None;
+        for (index, interceptor) in self.interceptors.iter().enumerate() {
+            child.set_current(index);
+            match interceptor.after_valid_with_context(
+                &mut child,
+                captcha_type,
+                match_param,
+                valid_data,
+                basic_valid,
+            )? {
+                InterceptorDecision::Continue => {}
+                InterceptorDecision::Return(response) => {
+                    child.set_previous_return(&response)?;
+                    result = Some(response);
+                }
+                InterceptorDecision::Terminate => break,
+            }
+        }
+        Ok(result.map_or(InterceptorDecision::Continue, InterceptorDecision::Return))
     }
 
     fn before_generate(

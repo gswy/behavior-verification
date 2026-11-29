@@ -5,16 +5,15 @@ use crate::resource::{
     ACTIVE_IMAGE, FIXED_IMAGE, ImageCaptchaResourceManager, MASK_IMAGE, ResourceMap,
 };
 use ::image::{DynamicImage, Rgba, RgbaImage, imageops};
-use ab_glyph::{FontArc, PxScale};
-use imageproc::drawing::{draw_hollow_rect_mut, draw_text_mut};
-use imageproc::rect::Rect;
+use ab_glyph::PxScale;
+use imageproc::drawing::{draw_filled_circle_mut, draw_line_segment_mut, draw_text_mut};
 use rand::Rng;
 use rand::seq::SliceRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ImageCaptchaInfo {
     pub captcha_type: String,
     pub background_image: Option<String>,
@@ -51,16 +50,73 @@ impl ImageCaptchaInfo {
 
 pub trait ImageCaptchaGenerator: Send + Sync {
     fn generate(&self, param: &GenerateParam) -> Result<ImageCaptchaInfo>;
+
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImageTransformData {
+    pub background_image: Option<String>,
+    pub template_image: Option<String>,
+}
+
+pub trait ImageTransform: Send + Sync {
+    fn transform(
+        &self,
+        param: &GenerateParam,
+        background: Option<&DynamicImage>,
+        template: Option<&DynamicImage>,
+        background_resource: Option<&Value>,
+        template_resource: Option<&Value>,
+        custom_data: &Value,
+    ) -> Result<ImageTransformData>;
+}
+
+#[derive(Default)]
+pub struct Base64ImageTransform;
+
+impl ImageTransform for Base64ImageTransform {
+    fn transform(
+        &self,
+        param: &GenerateParam,
+        background: Option<&DynamicImage>,
+        template: Option<&DynamicImage>,
+        _background_resource: Option<&Value>,
+        _template_resource: Option<&Value>,
+        _custom_data: &Value,
+    ) -> Result<ImageTransformData> {
+        Ok(ImageTransformData {
+            background_image: background
+                .map(|image| encode_data_url(image, &param.background_format_name))
+                .transpose()?,
+            template_image: template
+                .map(|image| encode_data_url(image, &param.template_format_name))
+                .transpose()?,
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct MultiImageCaptchaGenerator {
     resource_manager: Arc<ImageCaptchaResourceManager>,
+    image_transform: Arc<dyn ImageTransform>,
 }
 
 impl MultiImageCaptchaGenerator {
     pub fn new(resource_manager: Arc<ImageCaptchaResourceManager>) -> Self {
-        Self { resource_manager }
+        Self::with_transform(resource_manager, Arc::new(Base64ImageTransform))
+    }
+
+    pub fn with_transform(
+        resource_manager: Arc<ImageCaptchaResourceManager>,
+        image_transform: Arc<dyn ImageTransform>,
+    ) -> Self {
+        Self {
+            resource_manager,
+            image_transform,
+        }
     }
 
     pub fn resource_manager(&self) -> &Arc<ImageCaptchaResourceManager> {
@@ -71,18 +127,26 @@ impl MultiImageCaptchaGenerator {
 impl ImageCaptchaGenerator for MultiImageCaptchaGenerator {
     fn generate(&self, param: &GenerateParam) -> Result<ImageCaptchaInfo> {
         match param.captcha_type.to_ascii_uppercase().as_str() {
-            captcha_type::SLIDER => {
-                SliderGenerator::new(self.resource_manager.clone()).generate(param)
-            }
-            captcha_type::ROTATE => {
-                RotateGenerator::new(self.resource_manager.clone()).generate(param)
-            }
-            captcha_type::CONCAT => {
-                ConcatGenerator::new(self.resource_manager.clone()).generate(param)
-            }
-            captcha_type::WORD_IMAGE_CLICK => {
-                WordImageClickGenerator::new(self.resource_manager.clone()).generate(param)
-            }
+            captcha_type::SLIDER => SliderGenerator::with_transform(
+                self.resource_manager.clone(),
+                self.image_transform.clone(),
+            )
+            .generate(param),
+            captcha_type::ROTATE => RotateGenerator::with_transform(
+                self.resource_manager.clone(),
+                self.image_transform.clone(),
+            )
+            .generate(param),
+            captcha_type::CONCAT => ConcatGenerator::with_transform(
+                self.resource_manager.clone(),
+                self.image_transform.clone(),
+            )
+            .generate(param),
+            captcha_type::WORD_IMAGE_CLICK => WordImageClickGenerator::with_transform(
+                self.resource_manager.clone(),
+                self.image_transform.clone(),
+            )
+            .generate(param),
             captcha_type::POW => PowGenerator.generate(param),
             other => Err(CaptchaError::UnsupportedCaptchaType(other.to_owned())),
         }
@@ -157,11 +221,22 @@ fn create_obfuscate(fixed: &DynamicImage) -> DynamicImage {
 
 pub struct SliderGenerator {
     manager: Arc<ImageCaptchaResourceManager>,
+    image_transform: Arc<dyn ImageTransform>,
 }
 
 impl SliderGenerator {
     pub fn new(manager: Arc<ImageCaptchaResourceManager>) -> Self {
-        Self { manager }
+        Self::with_transform(manager, Arc::new(Base64ImageTransform))
+    }
+
+    pub fn with_transform(
+        manager: Arc<ImageCaptchaResourceManager>,
+        image_transform: Arc<dyn ImageTransform>,
+    ) -> Self {
+        Self {
+            manager,
+            image_transform,
+        }
     }
 }
 
@@ -193,7 +268,7 @@ impl ImageCaptchaGenerator for SliderGenerator {
         if param.obfuscate {
             let obfuscate = create_obfuscate(&fixed);
             let obfuscate_width = obfuscate.width();
-            let other_x = if x + fixed.width() < background.width() / 2 {
+            let other_x = if background.width() / 2 > x + fixed.width() / 2 {
                 checked_range(
                     x + fixed.width(),
                     background.width().saturating_sub(fixed.width()),
@@ -213,10 +288,18 @@ impl ImageCaptchaGenerator for SliderGenerator {
         image::overlay(&mut cut, &active, 0, 0);
         let mut matrix = image::transparent(active.width(), background.height());
         image::overlay(&mut matrix, &cut, 0, y as i64);
+        let transformed = self.image_transform.transform(
+            param,
+            Some(&background),
+            Some(&matrix),
+            Some(&serde_json::to_value(&resource)?),
+            Some(&serde_json::to_value(&template)?),
+            &Value::Null,
+        )?;
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::SLIDER.to_owned(),
-            background_image: Some(encode_data_url(&background, &param.background_format_name)?),
-            template_image: Some(encode_data_url(&matrix, &param.template_format_name)?),
+            background_image: transformed.background_image,
+            template_image: transformed.template_image,
             background_image_tag: resource.tag.clone(),
             template_image_tag: template.tag.clone(),
             background_image_width: Some(background.width()),
@@ -233,11 +316,22 @@ impl ImageCaptchaGenerator for SliderGenerator {
 
 pub struct RotateGenerator {
     manager: Arc<ImageCaptchaResourceManager>,
+    image_transform: Arc<dyn ImageTransform>,
 }
 
 impl RotateGenerator {
     pub fn new(manager: Arc<ImageCaptchaResourceManager>) -> Self {
-        Self { manager }
+        Self::with_transform(manager, Arc::new(Base64ImageTransform))
+    }
+
+    pub fn with_transform(
+        manager: Arc<ImageCaptchaResourceManager>,
+        image_transform: Arc<dyn ImageTransform>,
+    ) -> Self {
+        Self {
+            manager,
+            image_transform,
+        }
     }
 }
 
@@ -281,10 +375,18 @@ impl ImageCaptchaGenerator for RotateGenerator {
         let dx = matrix.width() as i64 / 2 - rotated.width() as i64 / 2;
         let dy = matrix.height() as i64 / 2 - rotated.height() as i64 / 2;
         image::overlay(&mut matrix, &rotated, dx, dy);
+        let transformed = self.image_transform.transform(
+            param,
+            Some(&background),
+            Some(&matrix),
+            Some(&serde_json::to_value(&resource)?),
+            Some(&serde_json::to_value(&template)?),
+            &Value::Null,
+        )?;
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::ROTATE.to_owned(),
-            background_image: Some(encode_data_url(&background, &param.background_format_name)?),
-            template_image: Some(encode_data_url(&matrix, &param.template_format_name)?),
+            background_image: transformed.background_image,
+            template_image: transformed.template_image,
             background_image_tag: resource.tag.clone(),
             template_image_tag: template.tag.clone(),
             background_image_width: Some(background.width()),
@@ -301,11 +403,22 @@ impl ImageCaptchaGenerator for RotateGenerator {
 
 pub struct ConcatGenerator {
     manager: Arc<ImageCaptchaResourceManager>,
+    image_transform: Arc<dyn ImageTransform>,
 }
 
 impl ConcatGenerator {
     pub fn new(manager: Arc<ImageCaptchaResourceManager>) -> Self {
-        Self { manager }
+        Self::with_transform(manager, Arc::new(Base64ImageTransform))
+    }
+
+    pub fn with_transform(
+        manager: Arc<ImageCaptchaResourceManager>,
+        image_transform: Arc<dyn ImageTransform>,
+    ) -> Self {
+        Self {
+            manager,
+            image_transform,
+        }
     }
 }
 
@@ -331,11 +444,19 @@ impl ImageCaptchaGenerator for ConcatGenerator {
         let (left, right) = image::split_vertical(&top, random_x)?;
         let shuffled_top = image::concat_horizontal(&right, &left);
         let output = image::concat_vertical(&shuffled_top, &bottom);
+        let transformed = self.image_transform.transform(
+            param,
+            Some(&output),
+            None,
+            Some(&serde_json::to_value(&resource)?),
+            None,
+            &json!({ "randomY": random_y }),
+        )?;
         let view_data = json!({ "randomY": random_y });
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::CONCAT.to_owned(),
-            background_image: Some(encode_data_url(&output, &param.background_format_name)?),
-            template_image: None,
+            background_image: transformed.background_image,
+            template_image: transformed.template_image,
             background_image_tag: resource.tag.clone(),
             template_image_tag: None,
             background_image_width: Some(output.width()),
@@ -364,6 +485,11 @@ impl ImageCaptchaGenerator for PowGenerator {
             .ok_or_else(|| {
                 CaptchaError::InvalidParameter("powParam must contain three values".to_owned())
             })?;
+        if values.iter().any(|value| value.as_u64().is_none()) {
+            return Err(CaptchaError::InvalidParameter(
+                "powParam values must be unsigned integers".to_owned(),
+            ));
+        }
         let view_data = json!({ "POW": values });
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::POW.to_owned(),
@@ -394,11 +520,22 @@ struct ClickDefinition {
 
 pub struct WordImageClickGenerator {
     manager: Arc<ImageCaptchaResourceManager>,
+    image_transform: Arc<dyn ImageTransform>,
 }
 
 impl WordImageClickGenerator {
     pub fn new(manager: Arc<ImageCaptchaResourceManager>) -> Self {
-        Self { manager }
+        Self::with_transform(manager, Arc::new(Base64ImageTransform))
+    }
+
+    pub fn with_transform(
+        manager: Arc<ImageCaptchaResourceManager>,
+        image_transform: Arc<dyn ImageTransform>,
+    ) -> Self {
+        Self {
+            manager,
+            image_transform,
+        }
     }
 }
 
@@ -411,9 +548,7 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
         let font_resource = self
             .manager
             .random_resource("font", param.extra_string("fontTag").as_deref())?;
-        let font = FontArc::try_from_vec(self.manager.read(&font_resource)?).map_err(|_| {
-            CaptchaError::Resource("font is not a supported TrueType font".to_owned())
-        })?;
+        let font = self.manager.font(&font_resource)?;
         let check_count = param.extra_u64("checkClickCount").unwrap_or(4) as usize;
         let interference_count = param.extra_u64("interferenceCount").unwrap_or(2) as usize;
         let total = check_count + interference_count;
@@ -450,8 +585,12 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
                 rand::thread_rng().gen_range(0..=254),
                 255,
             ]);
-            draw_text_mut(&mut icon, color, 5, 5, scale, &font, &text);
-            imageops::overlay(&mut background, &icon, x as i64, y as i64);
+            draw_text_mut(&mut icon, color, 5, 5, scale, font.as_ref(), &text);
+            let rotated = image::rotate(
+                &DynamicImage::ImageRgba8(icon),
+                rand::thread_rng().gen_range(0.0..85.0),
+            );
+            imageops::overlay(&mut background, &rotated.to_rgba8(), x as i64, y as i64);
             all.push(ClickDefinition {
                 x: x + icon_size / 2,
                 y: y + icon_size / 2,
@@ -475,16 +614,22 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
             6,
             6,
             scale,
-            &font,
+            font.as_ref(),
             &tip_text,
         );
         for _ in 0..2 {
-            let y = rand::thread_rng().gen_range(0..tip_height) as i32;
-            draw_hollow_rect_mut(
-                &mut tip,
-                Rect::at(0, y).of_size(tip_width, 1),
-                Rgba([180, 80, 80, 255]),
-            );
+            let mut rng = rand::thread_rng();
+            let x1 = rng.gen_range(0..tip_width) as f32;
+            let y1 = rng.gen_range(0..tip_height) as f32;
+            let x2 = rng.gen_range(0..tip_width) as f32;
+            let y2 = rng.gen_range(0..tip_height) as f32;
+            draw_line_segment_mut(&mut tip, (x1, y1), (x2, y2), Rgba([180, 80, 80, 255]));
+        }
+        for _ in 0..5 {
+            let mut rng = rand::thread_rng();
+            let x = rng.gen_range(0..tip_width) as i32;
+            let y = rng.gen_range(0..tip_height) as i32;
+            draw_filled_circle_mut(&mut tip, (x, y), 2, Rgba([180, 80, 80, 255]));
         }
         let percentages: Vec<String> = checked
             .iter()
@@ -501,18 +646,20 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
             "clickImageCheckOrder": true,
             "percentage": format!("{};", percentages.join(";")),
         });
+        let transformed = self.image_transform.transform(
+            param,
+            Some(&DynamicImage::ImageRgba8(background.clone())),
+            Some(&DynamicImage::ImageRgba8(tip.clone())),
+            Some(&serde_json::to_value(&resource)?),
+            internal_data.get("clickDefinitions"),
+            &internal_data,
+        )?;
         let background_width = background.width();
         let background_height = background.height();
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::WORD_IMAGE_CLICK.to_owned(),
-            background_image: Some(encode_data_url(
-                &DynamicImage::ImageRgba8(background),
-                &param.background_format_name,
-            )?),
-            template_image: Some(encode_data_url(
-                &DynamicImage::ImageRgba8(tip),
-                &param.template_format_name,
-            )?),
+            background_image: transformed.background_image,
+            template_image: transformed.template_image,
             background_image_tag: resource.tag.clone(),
             template_image_tag: None,
             background_image_width: Some(background_width),

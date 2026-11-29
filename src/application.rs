@@ -1,7 +1,9 @@
 use crate::cache::{CacheStore, LocalCacheStore, cache_key};
-use crate::error::Result;
-use crate::generator::{ImageCaptchaGenerator, MultiImageCaptchaGenerator};
-use crate::interceptor::{CaptchaInterceptor, EmptyCaptchaInterceptor};
+use crate::error::{CaptchaError, Result};
+use crate::generator::{
+    Base64ImageTransform, ImageCaptchaGenerator, ImageTransform, MultiImageCaptchaGenerator,
+};
+use crate::interceptor::{CaptchaInterceptor, EmptyCaptchaInterceptor, InterceptorDecision};
 use crate::protocol::{
     ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, MatchParam, captcha_type,
     response_code,
@@ -76,12 +78,16 @@ impl CaptchaApplication {
         param.captcha_type = param.captcha_type.to_ascii_uppercase();
         match self.generate_inner(&mut param) {
             Ok(response) => response,
-            Err(error) => ApiResponse::message(response_code::INTERNAL_ERROR, error.to_string()),
+            Err(error) => ApiResponse::message(Self::error_code(&error), error.to_string()),
         }
     }
 
     fn generate_inner(&self, param: &mut GenerateParam) -> Result<ApiResponse<CaptchaResponse>> {
-        if let Some(response) = self.interceptor.before_generate(param)? {
+        let mut context = self.interceptor.create_context();
+        if let InterceptorDecision::Return(response) = self
+            .interceptor
+            .before_generate_with_context(&mut context, param)?
+        {
             return Ok(response);
         }
         let id = param
@@ -94,14 +100,20 @@ impl CaptchaApplication {
                 id
             });
         param.id = Some(id.clone());
-        let (mut info, generated_by_interceptor) =
-            match self.interceptor.before_generate_image(param)? {
-                Some(info) => (info, true),
-                None => (self.generator.generate(param)?, false),
-            };
+        let mut context = self.interceptor.create_context();
+        let (mut info, generated_by_interceptor) = match self
+            .interceptor
+            .before_generate_image_with_context(&mut context, param)?
+        {
+            InterceptorDecision::Return(info) => (info, true),
+            InterceptorDecision::Continue | InterceptorDecision::Terminate => {
+                (self.generator.generate(param)?, false)
+            }
+        };
         if !generated_by_interceptor {
+            let mut context = self.interceptor.create_context();
             self.interceptor
-                .before_wrap_image_captcha_info(param, &mut info)?;
+                .before_wrap_image_captcha_info_with_context(&mut context, param, &mut info)?;
             if let Some(tolerant) = param
                 .extra("tolerant")
                 .and_then(serde_json::Value::as_f64)
@@ -109,25 +121,38 @@ impl CaptchaApplication {
             {
                 info.tolerant = Some(tolerant as f32);
             }
-            self.interceptor.after_generate_image(param, &info)?;
-        }
-        let response = if let Some(response) = self.interceptor.before_generate_valid_data(&info)? {
-            response
-        } else {
-            let mut valid_data = self.validator.generate_image_captcha_valid_data(&info)?;
-            valid_data.insert("_id", id.clone());
+            let mut context = self.interceptor.create_context();
             self.interceptor
-                .after_generate_valid_data(&info, &mut valid_data)?;
-            let key = cache_key(&self.config.prefix, &id)?;
-            self.cache.set(
-                &key,
-                valid_data,
-                self.config.expire_for(&param.captcha_type),
-            )?;
-            ApiResponse::success(info.response(id.clone()))
+                .after_generate_image_with_context(&mut context, param, &info)?;
+        }
+        let mut context = self.interceptor.create_context();
+        let response = match self
+            .interceptor
+            .before_generate_valid_data_with_context(&mut context, &info)?
+        {
+            InterceptorDecision::Return(response) => response,
+            InterceptorDecision::Continue | InterceptorDecision::Terminate => {
+                let mut valid_data = self.validator.generate_image_captcha_valid_data(&info)?;
+                valid_data.insert("_id", id.clone());
+                let mut context = self.interceptor.create_context();
+                self.interceptor.after_generate_valid_data_with_context(
+                    &mut context,
+                    &info,
+                    &mut valid_data,
+                )?;
+                let key = cache_key(&self.config.prefix, &id)?;
+                self.cache.set(
+                    &key,
+                    valid_data,
+                    self.config.expire_for(&param.captcha_type),
+                )?;
+                ApiResponse::success(info.response(id.clone()))
+            }
         };
         let response_data = response.data.clone().unwrap_or_else(|| info.response(id));
-        self.interceptor.after_generate(&info, &response_data)?;
+        let mut context = self.interceptor.create_context();
+        self.interceptor
+            .after_generate_with_context(&mut context, &info, &response_data)?;
         Ok(response)
     }
 
@@ -160,8 +185,22 @@ impl CaptchaApplication {
     pub fn matching_param(&self, id: &str, match_param: MatchParam) -> ApiResponse<()> {
         match self.matching_inner(id, match_param) {
             Ok(response) => response,
-            Err(error) => ApiResponse::message(response_code::INVALID_PARAMETER, error.to_string()),
+            Err(error) => ApiResponse::message(Self::error_code(&error), error.to_string()),
         }
+    }
+
+    fn error_code(error: &CaptchaError) -> i32 {
+        match error {
+            CaptchaError::InvalidParameter(_) | CaptchaError::UnsupportedCaptchaType(_) => {
+                response_code::INVALID_PARAMETER
+            }
+            _ => response_code::INTERNAL_ERROR,
+        }
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.generator.close()?;
+        self.cache.close()
     }
 
     fn matching_inner(&self, id: &str, match_param: MatchParam) -> Result<ApiResponse<()>> {
@@ -175,10 +214,13 @@ impl CaptchaApplication {
             .to_owned();
         valid_data.insert("_id", id.to_owned());
         let valid_json = serde_json::to_value(&valid_data)?;
-        if let Some(response) =
-            self.interceptor
-                .before_valid(&captcha_type, &match_param, &valid_json)?
-        {
+        let mut context = self.interceptor.create_context();
+        if let InterceptorDecision::Return(response) = self.interceptor.before_valid_with_context(
+            &mut context,
+            &captcha_type,
+            &match_param,
+            &valid_json,
+        )? {
             return Ok(response);
         }
         let Some(track) = match_param.track.as_ref() else {
@@ -189,10 +231,14 @@ impl CaptchaApplication {
         };
         let basic = self.validator.valid(track, &mut valid_data);
         let valid_json = serde_json::to_value(&valid_data)?;
-        if let Some(response) =
-            self.interceptor
-                .after_valid(&captcha_type, &match_param, &valid_json, &basic)?
-        {
+        let mut context = self.interceptor.create_context();
+        if let InterceptorDecision::Return(response) = self.interceptor.after_valid_with_context(
+            &mut context,
+            &captcha_type,
+            &match_param,
+            &valid_json,
+            &basic,
+        )? {
             return Ok(response);
         }
         Ok(basic)
@@ -217,6 +263,7 @@ pub struct CaptchaApplicationBuilder {
     config: CaptchaConfig,
     resource_store: Arc<dyn ResourceStore>,
     generator: Option<Arc<dyn ImageCaptchaGenerator>>,
+    image_transform: Option<Arc<dyn ImageTransform>>,
     validator: Option<Arc<dyn ImageCaptchaValidator>>,
     cache: Option<Arc<dyn CacheStore>>,
     interceptor: Option<Arc<dyn CaptchaInterceptor>>,
@@ -228,6 +275,7 @@ impl Default for CaptchaApplicationBuilder {
             config: CaptchaConfig::default(),
             resource_store: Arc::new(LocalMemoryResourceStore::default()),
             generator: None,
+            image_transform: None,
             validator: None,
             cache: None,
             interceptor: None,
@@ -315,6 +363,11 @@ impl CaptchaApplicationBuilder {
         self
     }
 
+    pub fn image_transform(mut self, image_transform: Arc<dyn ImageTransform>) -> Self {
+        self.image_transform = Some(image_transform);
+        self
+    }
+
     pub fn validator(mut self, validator: Arc<dyn ImageCaptchaValidator>) -> Self {
         self.validator = Some(validator);
         self
@@ -332,9 +385,15 @@ impl CaptchaApplicationBuilder {
 
     pub fn build(self) -> CaptchaApplication {
         let manager = Arc::new(ImageCaptchaResourceManager::new(self.resource_store));
-        let generator = self
-            .generator
-            .unwrap_or_else(|| Arc::new(MultiImageCaptchaGenerator::new(manager)));
+        let generator = self.generator.unwrap_or_else(|| {
+            let image_transform = self
+                .image_transform
+                .unwrap_or_else(|| Arc::new(Base64ImageTransform));
+            Arc::new(MultiImageCaptchaGenerator::with_transform(
+                manager,
+                image_transform,
+            ))
+        });
         CaptchaApplication {
             generator,
             validator: self

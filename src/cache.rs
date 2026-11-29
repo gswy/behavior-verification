@@ -11,6 +11,10 @@ pub trait CacheStore: Send + Sync {
     fn set(&self, key: &str, value: ValidationData, ttl: Duration) -> Result<()>;
     fn incr(&self, key: &str, delta: i64, ttl: Duration) -> Result<i64>;
     fn get_long(&self, key: &str) -> Result<Option<i64>>;
+
+    fn close(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

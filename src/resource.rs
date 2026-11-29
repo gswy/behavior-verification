@@ -1,4 +1,5 @@
 use crate::error::{CaptchaError, Result};
+use ab_glyph::FontArc;
 use rand::seq::IteratorRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -90,6 +91,46 @@ pub trait ResourceStore: Send + Sync {
     fn list_templates(&self, captcha_type: &str, tag: Option<&str>) -> Vec<ResourceMap>;
     fn random_resource(&self, captcha_type: &str, tag: Option<&str>) -> Result<Resource>;
     fn random_template(&self, captcha_type: &str, tag: Option<&str>) -> Result<ResourceMap>;
+    fn random_resources(
+        &self,
+        captcha_type: &str,
+        tag: Option<&str>,
+        quantity: usize,
+    ) -> Result<Vec<Resource>> {
+        let resources = self.list_resources(captcha_type, tag);
+        if quantity > resources.len() {
+            return Err(CaptchaError::Resource(format!(
+                "requested {quantity} resources but only {} are available",
+                resources.len()
+            )));
+        }
+        if quantity == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(resources
+            .into_iter()
+            .choose_multiple(&mut rand::thread_rng(), quantity))
+    }
+    fn random_templates(
+        &self,
+        captcha_type: &str,
+        tag: Option<&str>,
+        quantity: usize,
+    ) -> Result<Vec<ResourceMap>> {
+        let templates = self.list_templates(captcha_type, tag);
+        if quantity > templates.len() {
+            return Err(CaptchaError::Resource(format!(
+                "requested {quantity} templates but only {} are available",
+                templates.len()
+            )));
+        }
+        if quantity == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(templates
+            .into_iter()
+            .choose_multiple(&mut rand::thread_rng(), quantity))
+    }
     fn delete_resource(&self, captcha_type: &str, id: &str) -> Option<Resource>;
     fn delete_template(&self, captcha_type: &str, id: &str) -> Option<ResourceMap>;
     fn clear_resources(&self);
@@ -391,6 +432,7 @@ impl ResourceProviders {
 pub struct ImageCaptchaResourceManager {
     pub store: Arc<dyn ResourceStore>,
     pub providers: Arc<ResourceProviders>,
+    font_cache: Arc<parking_lot::RwLock<HashMap<String, Arc<FontArc>>>>,
 }
 
 impl ImageCaptchaResourceManager {
@@ -398,6 +440,7 @@ impl ImageCaptchaResourceManager {
         Self {
             store,
             providers: Arc::new(ResourceProviders::new()),
+            font_cache: Arc::new(parking_lot::RwLock::new(HashMap::new())),
         }
     }
 
@@ -405,6 +448,7 @@ impl ImageCaptchaResourceManager {
         Self {
             store,
             providers: Arc::new(providers),
+            font_cache: Arc::new(parking_lot::RwLock::new(HashMap::new())),
         }
     }
 
@@ -416,7 +460,42 @@ impl ImageCaptchaResourceManager {
         self.store.random_template(captcha_type, tag)
     }
 
+    pub fn random_resources(
+        &self,
+        captcha_type: &str,
+        tag: Option<&str>,
+        quantity: usize,
+    ) -> Result<Vec<Resource>> {
+        self.store.random_resources(captcha_type, tag, quantity)
+    }
+
+    pub fn random_templates(
+        &self,
+        captcha_type: &str,
+        tag: Option<&str>,
+        quantity: usize,
+    ) -> Result<Vec<ResourceMap>> {
+        self.store.random_templates(captcha_type, tag, quantity)
+    }
+
     pub fn read(&self, resource: &Resource) -> Result<Vec<u8>> {
         self.providers.read(resource)
+    }
+
+    pub fn font(&self, resource: &Resource) -> Result<Arc<FontArc>> {
+        if let Some(font) = self.font_cache.read().get(&resource.id).cloned() {
+            return Ok(font);
+        }
+        let font = Arc::new(FontArc::try_from_vec(self.read(resource)?).map_err(|_| {
+            CaptchaError::Resource(format!(
+                "font is not a supported TrueType font: {}",
+                resource.data
+            ))
+        })?);
+        let mut cache = self.font_cache.write();
+        Ok(cache
+            .entry(resource.id.clone())
+            .or_insert_with(|| font)
+            .clone())
     }
 }

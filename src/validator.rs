@@ -215,6 +215,9 @@ impl SimpleImageCaptchaValidator {
         let Some(count) = values[2].as_u64().map(|value| value as usize) else {
             return false;
         };
+        if difficulty > 64 || salt_len > 64 || count == 0 {
+            return false;
+        }
         let Some(token) = valid_data.string("_id") else {
             return false;
         };
