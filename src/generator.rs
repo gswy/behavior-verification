@@ -157,12 +157,8 @@ fn read_image(
     manager: &ImageCaptchaResourceManager,
     resource: &crate::resource::Resource,
 ) -> Result<DynamicImage> {
-    image::decode(&manager.read(resource)?).map_err(|error| {
-        CaptchaError::Image(format!(
-            "failed to decode resource {}: {error}",
-            resource.data
-        ))
-    })
+    image::decode(&manager.read(resource)?)
+        .map_err(|error| CaptchaError::Image(format!("failed to decode captcha resource: {error}")))
 }
 
 fn template_image(
@@ -348,6 +344,11 @@ impl ImageCaptchaGenerator for RotateGenerator {
         let active = template_image(&self.manager, &template, ACTIVE_IMAGE)?;
         let mask = optional_template_image(&self.manager, &template, MASK_IMAGE)?
             .unwrap_or_else(|| fixed.clone());
+        if fixed.width() > background.width() || fixed.height() > background.height() {
+            return Err(CaptchaError::Image(
+                "rotation template exceeds background".to_owned(),
+            ));
+        }
         let x = background.width() / 2 - fixed.width() / 2;
         let y = background.height() / 2 - fixed.height() / 2;
         let cut = image::cut_image(&background, &mask, x, y)?;
@@ -490,6 +491,14 @@ impl ImageCaptchaGenerator for PowGenerator {
                 "powParam values must be unsigned integers".to_owned(),
             ));
         }
+        if !(4..=64).contains(&values[0].as_u64().unwrap_or(0))
+            || !(8..=64).contains(&values[1].as_u64().unwrap_or(0))
+            || !(1..=16).contains(&values[2].as_u64().unwrap_or(0))
+        {
+            return Err(CaptchaError::InvalidParameter(
+                "powParam requires difficulty 4..64, salt length 8..64 and count 1..16".to_owned(),
+            ));
+        }
         let view_data = json!({ "POW": values });
         Ok(ImageCaptchaInfo {
             captcha_type: captcha_type::POW.to_owned(),
@@ -549,8 +558,22 @@ impl ImageCaptchaGenerator for WordImageClickGenerator {
             .manager
             .random_resource("font", param.extra_string("fontTag").as_deref())?;
         let font = self.manager.font(&font_resource)?;
-        let check_count = param.extra_u64("checkClickCount").unwrap_or(4) as usize;
-        let interference_count = param.extra_u64("interferenceCount").unwrap_or(2) as usize;
+        let bounded_count = |name: &str, default: u64, min: u64| -> Result<usize> {
+            let value = match param.extra(name) {
+                Some(value) => value
+                    .as_u64()
+                    .filter(|value| (min..=16).contains(value))
+                    .ok_or_else(|| {
+                        CaptchaError::InvalidParameter(format!(
+                            "{name} must be an integer in {min}..16"
+                        ))
+                    })?,
+                None => default,
+            };
+            Ok(value as usize)
+        };
+        let check_count = bounded_count("checkClickCount", 4, 1)?;
+        let interference_count = bounded_count("interferenceCount", 2, 0)?;
         let total = check_count + interference_count;
         if total == 0 {
             return Err(CaptchaError::InvalidParameter(

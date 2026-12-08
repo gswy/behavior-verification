@@ -5,7 +5,18 @@ use imageproc::geometric_transformations::{Interpolation, rotate_about_center};
 use std::io::Cursor;
 
 pub fn decode(bytes: &[u8]) -> Result<DynamicImage> {
-    image::load_from_memory(bytes).map_err(CaptchaError::from)
+    if bytes.len() > 16 * 1024 * 1024 {
+        return Err(CaptchaError::Image(
+            "encoded image exceeds 16 MiB".to_owned(),
+        ));
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().map_err(CaptchaError::from)
 }
 
 pub fn encode_data_url(image: &DynamicImage, format: &str) -> Result<String> {
@@ -87,8 +98,8 @@ pub fn split_horizontal(image: &DynamicImage, y: u32) -> Result<(DynamicImage, D
         ));
     }
     Ok((
-        image.crop_imm(0, 0, image.width(), image.height() - y),
-        image.crop_imm(0, image.height() - y, image.width(), y),
+        image.crop_imm(0, 0, image.width(), y),
+        image.crop_imm(0, y, image.width(), image.height() - y),
     ))
 }
 

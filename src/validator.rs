@@ -50,7 +50,10 @@ impl SimpleImageCaptchaValidator {
         let (Some(new_percentage), Some(original)) = (new_percentage, original) else {
             return false;
         };
-        if !new_percentage.is_finite() || !original.is_finite() || !tolerant.is_finite() {
+        if !(0.0..=1.0).contains(&new_percentage)
+            || !(0.0..=1.0).contains(&original)
+            || !(0.0..=0.1).contains(&tolerant)
+        {
             return false;
         }
         new_percentage >= original - tolerant && new_percentage <= original + tolerant
@@ -67,17 +70,45 @@ impl SimpleImageCaptchaValidator {
         valid_data.number(TOLERANT_KEY).unwrap_or(default)
     }
 
-    fn validate_track_shape(track: &ImageCaptchaTrack) -> Option<ApiResponse<()>> {
-        if track.bg_image_width.is_none_or(|width| width < 1.0) {
+    pub(crate) fn validate_track_shape(track: &ImageCaptchaTrack) -> Option<ApiResponse<()>> {
+        let dimensions = [
+            track.bg_image_width,
+            track.bg_image_height,
+            track.template_image_width,
+            track.template_image_height,
+        ];
+        if track
+            .bg_image_width
+            .is_none_or(|width| !(1.0..=16384.0).contains(&width))
+            || dimensions
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite() || !(0.0..=16384.0).contains(&value))
+            || [track.left, track.top]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+        {
             return Some(ApiResponse::message(
                 response_code::INVALID_PARAMETER,
-                "验证码背景图片宽度参数错误",
+                "invalid image dimensions",
             ));
         }
-        if track.track_list.is_empty() {
+        if track.track_list.is_empty() || track.track_list.len() > 4096 {
             return Some(ApiResponse::message(
                 response_code::INVALID_PARAMETER,
-                "没有解析到滑动轨迹",
+                "track must contain 1 to 4096 points",
+            ));
+        }
+        if track.track_list.iter().any(|point| {
+            [point.x, point.y, point.t]
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+        }) {
+            return Some(ApiResponse::message(
+                response_code::INVALID_PARAMETER,
+                "track coordinates and times must be finite",
             ));
         }
         None
@@ -134,6 +165,9 @@ impl SimpleImageCaptchaValidator {
                 Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
             })
             .collect();
+        if expected.is_empty() {
+            return false;
+        }
         let Some(width) = track.bg_image_width else {
             return false;
         };
@@ -200,6 +234,9 @@ impl SimpleImageCaptchaValidator {
         let Some(data) = track.data.as_ref().and_then(Value::as_str) else {
             return false;
         };
+        if data.len() > 512 {
+            return false;
+        }
         let Some(values) = valid_data.get(POW_PARAM).and_then(Value::as_array) else {
             return false;
         };
@@ -215,7 +252,10 @@ impl SimpleImageCaptchaValidator {
         let Some(count) = values[2].as_u64().map(|value| value as usize) else {
             return false;
         };
-        if difficulty > 64 || salt_len > 64 || count == 0 {
+        if !(4..=64).contains(&difficulty)
+            || !(8..=64).contains(&salt_len)
+            || !(1..=16).contains(&count)
+        {
             return false;
         }
         let Some(token) = valid_data.string("_id") else {
@@ -239,7 +279,12 @@ impl ImageCaptchaValidator for SimpleImageCaptchaValidator {
     fn generate_image_captcha_valid_data(&self, info: &ImageCaptchaInfo) -> Result<ValidationData> {
         let mut data = ValidationData::default();
         data.insert(TYPE_KEY, info.captcha_type.clone());
-        if let Some(tolerant) = info.tolerant.filter(|value| *value > 0.0) {
+        if let Some(tolerant) = info.tolerant {
+            if !(0.0..=0.1).contains(&tolerant) {
+                return Err(CaptchaError::InvalidParameter(
+                    "tolerance must be between 0 and 0.1".to_owned(),
+                ));
+            }
             data.insert(TOLERANT_KEY, tolerant);
         }
         match info.captcha_type.to_ascii_uppercase().as_str() {
@@ -301,7 +346,16 @@ impl ImageCaptchaValidator for SimpleImageCaptchaValidator {
             return response;
         }
         let tolerant = Self::tolerant(valid_data, self.default_tolerant);
-        let valid = match Self::type_of(valid_data).as_str() {
+        let captcha_type = Self::type_of(valid_data);
+        // Enforce sliding track safety even when a caller installs custom hooks.
+        if matches!(
+            captcha_type.as_str(),
+            captcha_type::SLIDER | captcha_type::ROTATE | captcha_type::CONCAT
+        ) && !validate_basic_track(track)
+        {
+            return ApiResponse::message(response_code::TRACK_CHECK_FAIL, "invalid sliding track");
+        }
+        let valid = match captcha_type.as_str() {
             captcha_type::SLIDER | captcha_type::ROTATE | captcha_type::CONCAT => {
                 self.validate_slider(track, valid_data, tolerant)
             }
@@ -333,6 +387,9 @@ pub fn pow_verify(
     salt_len: usize,
     difficulty: usize,
 ) -> bool {
+    if !(4..=64).contains(&difficulty) || !(8..=64).contains(&salt_len) || index >= 16 {
+        return false;
+    }
     let challenge_index = index + 1;
     let salt_hex = pow_prng_hex(&format!("{token}{challenge_index}"), salt_len);
     let target_hex = pow_prng_hex(&format!("{token}{challenge_index}d"), difficulty);
@@ -375,60 +432,75 @@ fn hash_matches_target(hash: &[u8], target: &[u8], target_bits: usize) -> bool {
     true
 }
 
+/// Checks bounded, coherent pointer data. Client-provided tracks are not proof
+/// of human identity; rate limiting and challenge resources remain server policy.
 pub fn validate_basic_track(track: &ImageCaptchaTrack) -> bool {
-    let (Some(start), Some(stop), Some(width)) =
-        (track.start_time, track.stop_time, track.bg_image_width)
-    else {
+    let (Some(start), Some(stop), Some(width), Some(height)) = (
+        track.start_time,
+        track.stop_time,
+        track.bg_image_width,
+        track.bg_image_height,
+    ) else {
         return false;
     };
-    if stop < start
-        || stop - start < 300
-        || track.track_list.len() < 10
+    let Some(duration) = stop.checked_sub(start) else {
+        return false;
+    };
+    if start < 0
+        || !(300..=60_000).contains(&duration)
+        || !(1.0..=16384.0).contains(&width)
+        || !(1.0..=16384.0).contains(&height)
+        || !(10..=4096).contains(&track.track_list.len())
         || track.track_list.len() > (width * 5.0) as usize
     {
         return false;
     }
-    let Some(first) = track.track_list.first() else {
-        return false;
-    };
-    let (Some(first_x), Some(first_y)) = (first.x, first.y) else {
-        return false;
-    };
-    if first_x.abs() > 10.0 || first_y.abs() > 10.0 {
+    let first = &track.track_list[0];
+    let last = &track.track_list[track.track_list.len() - 1];
+    if !first.track_type.eq_ignore_ascii_case("down") || !last.track_type.eq_ignore_ascii_case("up")
+    {
         return false;
     }
-    let mut beyond_width = 0;
-    for window in track.track_list.windows(2) {
-        let (Some(previous_x), Some(previous_y), Some(x), Some(y)) =
-            (window[0].x, window[0].y, window[1].x, window[1].y)
-        else {
+    let (Some(first_x), Some(first_y), Some(first_t), Some(last_x), Some(last_t)) =
+        (first.x, first.y, first.t, last.x, last.t)
+    else {
+        return false;
+    };
+    if first_x.abs() > 10.0
+        || first_y.abs() > 10.0
+        || first_t.abs() > 10.0
+        || (last_t - duration as f32).abs() > 20.0
+        || (last_x - first_x).abs() < 1.0
+    {
+        return false;
+    }
+    let mut previous: Option<(f32, f32, f32)> = None;
+    for (index, point) in track.track_list.iter().enumerate() {
+        let (Some(x), Some(y), Some(t)) = (point.x, point.y, point.t) else {
             return false;
         };
-        if x >= width {
-            beyond_width += 1;
-        }
-        if x - previous_x > 50.0 || y - previous_y > 50.0 {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !t.is_finite()
+            || !(-10.0..=width + 10.0).contains(&x)
+            || y.abs() > height * 2.0 + 10.0
+            || !(0.0..=duration as f32 + 20.0).contains(&t)
+            || (index > 0
+                && index + 1 < track.track_list.len()
+                && !point.track_type.eq_ignore_ascii_case("move"))
+        {
             return false;
         }
+        if let Some((px, py, pt)) = previous
+            && (t < pt || (x - px).abs() > 50.0 || (y - py).abs() > 50.0)
+        {
+            return false;
+        }
+        previous = Some((x, y, t));
     }
-    if beyond_width > 200 {
-        return false;
-    }
-    let split = (track.track_list.len() as f32 * 0.7) as usize;
-    if split == 0 || split >= track.track_list.len() {
-        return false;
-    }
-    let first_t = track.track_list[0].t.unwrap_or_default();
-    let split_t = track.track_list[split - 1].t.unwrap_or_default();
-    let second_start_t = track.track_list[split].t.unwrap_or_default();
-    let last_t = track
-        .track_list
-        .last()
-        .and_then(|point| point.t)
-        .unwrap_or_default();
-    let start_average = (split_t - first_t) / split as f32;
-    let end_average = (last_t - second_start_t) / (track.track_list.len() - split) as f32;
-    end_average > start_average
+    // Event sampling frequency depends on the device/browser. Requiring wider
+    // timestamp intervals near release rejects valid, uniformly sampled motion.
+    true
 }
 
 #[cfg(test)]

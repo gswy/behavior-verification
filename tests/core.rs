@@ -1,15 +1,15 @@
-use captcha::application::CaptchaApplication;
-use captcha::cache::{CacheStore, cache_key};
-use captcha::generator::ImageCaptchaInfo;
-use captcha::interceptor::{
+use behavior_verification::application::CaptchaApplication;
+use behavior_verification::cache::{CacheStore, cache_key};
+use behavior_verification::generator::ImageCaptchaInfo;
+use behavior_verification::interceptor::{
     CaptchaInterceptor, CaptchaInterceptorGroup, InterceptorContext, InterceptorDecision,
 };
-use captcha::protocol::{GenerateParam, ImageCaptchaTrack, TrackPoint, captcha_type};
-use captcha::resource::{
+use behavior_verification::protocol::{GenerateParam, ImageCaptchaTrack, TrackPoint, captcha_type};
+use behavior_verification::resource::{
     EmbeddedResourceProvider, LocalMemoryResourceStore, Resource, ResourceProviders, ResourceStore,
 };
-use captcha::validator::pow_prng_hex;
-use captcha::{ImageTransform, ImageTransformData};
+use behavior_verification::validator::pow_prng_hex;
+use behavior_verification::{ImageTransform, ImageTransformData};
 use image::DynamicImage;
 use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -32,7 +32,7 @@ impl ImageTransform for FixedTransform {
         _background_resource: Option<&serde_json::Value>,
         _template_resource: Option<&serde_json::Value>,
         _custom_data: &serde_json::Value,
-    ) -> captcha::Result<ImageTransformData> {
+    ) -> behavior_verification::Result<ImageTransformData> {
         Ok(ImageTransformData {
             background_image: Some("https://cdn.example/background.jpg".to_owned()),
             template_image: Some("https://cdn.example/template.png".to_owned()),
@@ -47,7 +47,7 @@ struct TerminatingInterceptor {
 
 struct FixedIdGenerator;
 
-impl captcha::CaptchaIdGenerator for FixedIdGenerator {
+impl behavior_verification::CaptchaIdGenerator for FixedIdGenerator {
     fn generate(&self, captcha_type: &str) -> String {
         format!("{captcha_type}_fixed")
     }
@@ -58,8 +58,10 @@ impl CaptchaInterceptor for TerminatingInterceptor {
         &self,
         context: &mut InterceptorContext,
         _param: &GenerateParam,
-    ) -> captcha::Result<
-        InterceptorDecision<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>,
+    ) -> behavior_verification::Result<
+        InterceptorDecision<
+            behavior_verification::ApiResponse<behavior_verification::protocol::CaptchaResponse>,
+        >,
     > {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if context.parent().is_some() {
@@ -74,7 +76,11 @@ impl CaptchaInterceptor for OrderInterceptor {
     fn before_generate(
         &self,
         _param: &GenerateParam,
-    ) -> captcha::Result<Option<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>> {
+    ) -> behavior_verification::Result<
+        Option<
+            behavior_verification::ApiResponse<behavior_verification::protocol::CaptchaResponse>,
+        >,
+    > {
         self.order.lock().unwrap().push("before_generate");
         Ok(None)
     }
@@ -82,7 +88,7 @@ impl CaptchaInterceptor for OrderInterceptor {
     fn before_generate_image(
         &self,
         _param: &GenerateParam,
-    ) -> captcha::Result<Option<ImageCaptchaInfo>> {
+    ) -> behavior_verification::Result<Option<ImageCaptchaInfo>> {
         self.order.lock().unwrap().push("before_generate_image");
         Ok(None)
     }
@@ -91,7 +97,7 @@ impl CaptchaInterceptor for OrderInterceptor {
         &self,
         _param: &GenerateParam,
         _info: &mut ImageCaptchaInfo,
-    ) -> captcha::Result<()> {
+    ) -> behavior_verification::Result<()> {
         self.order.lock().unwrap().push("before_wrap");
         Ok(())
     }
@@ -100,7 +106,7 @@ impl CaptchaInterceptor for OrderInterceptor {
         &self,
         _param: &GenerateParam,
         _info: &ImageCaptchaInfo,
-    ) -> captcha::Result<()> {
+    ) -> behavior_verification::Result<()> {
         self.order.lock().unwrap().push("after_generate_image");
         Ok(())
     }
@@ -108,7 +114,11 @@ impl CaptchaInterceptor for OrderInterceptor {
     fn before_generate_valid_data(
         &self,
         _info: &ImageCaptchaInfo,
-    ) -> captcha::Result<Option<captcha::ApiResponse<captcha::protocol::CaptchaResponse>>> {
+    ) -> behavior_verification::Result<
+        Option<
+            behavior_verification::ApiResponse<behavior_verification::protocol::CaptchaResponse>,
+        >,
+    > {
         self.order.lock().unwrap().push("before_valid_data");
         Ok(None)
     }
@@ -116,8 +126,8 @@ impl CaptchaInterceptor for OrderInterceptor {
     fn after_generate_valid_data(
         &self,
         _info: &ImageCaptchaInfo,
-        _valid_data: &mut captcha::protocol::ValidationData,
-    ) -> captcha::Result<()> {
+        _valid_data: &mut behavior_verification::protocol::ValidationData,
+    ) -> behavior_verification::Result<()> {
         self.order.lock().unwrap().push("after_valid_data");
         Ok(())
     }
@@ -125,8 +135,8 @@ impl CaptchaInterceptor for OrderInterceptor {
     fn after_generate(
         &self,
         _info: &ImageCaptchaInfo,
-        _response: &captcha::protocol::CaptchaResponse,
-    ) -> captcha::Result<()> {
+        _response: &behavior_verification::protocol::CaptchaResponse,
+    ) -> behavior_verification::Result<()> {
         self.order.lock().unwrap().push("after_generate");
         Ok(())
     }
@@ -172,20 +182,24 @@ fn valid_track(width: f32, percentage: f32) -> ImageCaptchaTrack {
         stop_time: Some(800),
         left: None,
         top: None,
-        track_list: vec![
-            TrackPoint {
-                x: Some(0.0),
-                y: Some(0.0),
-                t: Some(0.0),
-                track_type: "down".to_owned(),
-            },
-            TrackPoint {
-                x: Some(width * percentage),
-                y: Some(0.0),
-                t: Some(800.0),
-                track_type: "up".to_owned(),
-            },
-        ],
+        track_list: (0..40)
+            .map(|i| {
+                let fraction = i as f32 / 39.0;
+                TrackPoint {
+                    x: Some(width * percentage * fraction),
+                    y: Some(0.0),
+                    t: Some(800.0 * fraction),
+                    track_type: if i == 0 {
+                        "down"
+                    } else if i == 39 {
+                        "up"
+                    } else {
+                        "move"
+                    }
+                    .to_owned(),
+                }
+            })
+            .collect(),
         data: None,
     }
 }
@@ -241,11 +255,11 @@ fn pow_hex_matches_sha256_reference() {
 
 #[test]
 fn local_cache_supports_ttl_and_counter() {
-    let store = captcha::cache::LocalCacheStore::default();
+    let store = behavior_verification::cache::LocalCacheStore::default();
     store.incr("counter", 2, Duration::from_secs(1)).unwrap();
     store.incr("counter", 3, Duration::from_secs(1)).unwrap();
     assert_eq!(store.get_long("counter").unwrap(), Some(5));
-    let mut data = captcha::protocol::ValidationData::default();
+    let mut data = behavior_verification::protocol::ValidationData::default();
     data.insert("value", json!(true));
     store.set("value", data, Duration::from_millis(1)).unwrap();
     std::thread::sleep(Duration::from_millis(3));
@@ -254,8 +268,8 @@ fn local_cache_supports_ttl_and_counter() {
 
 #[test]
 fn local_cache_get_and_remove_is_atomic_under_competition() {
-    let store = Arc::new(captcha::cache::LocalCacheStore::default());
-    let mut value = captcha::protocol::ValidationData::default();
+    let store = Arc::new(behavior_verification::cache::LocalCacheStore::default());
+    let mut value = behavior_verification::protocol::ValidationData::default();
     value.insert("value", json!(true));
     store
         .set("captcha:race", value, Duration::from_secs(1))
@@ -341,7 +355,7 @@ fn custom_embedded_provider_can_replace_a_resource_namespace() {
 
 #[test]
 fn caller_supplied_id_is_used_and_consumed_once() {
-    let app = application();
+    let app = CaptchaApplication::builder().allow_custom_ids(true).build();
     let param = GenerateParam::builder()
         .captcha_type(captcha_type::POW)
         .id("custom-token")
@@ -477,7 +491,9 @@ fn pow_matching_accepts_solver_nonces() {
         .map(|index| {
             (0..2_000_000)
                 .find(|nonce| {
-                    captcha::validator::pow_verify(&data.id, index, *nonce, salt_len, difficulty)
+                    behavior_verification::validator::pow_verify(
+                        &data.id, index, *nonce, salt_len, difficulty,
+                    )
                 })
                 .expect("test solver should find a nonce")
         })

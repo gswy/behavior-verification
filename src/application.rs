@@ -3,7 +3,10 @@ use crate::error::{CaptchaError, Result};
 use crate::generator::{
     Base64ImageTransform, ImageCaptchaGenerator, ImageTransform, MultiImageCaptchaGenerator,
 };
-use crate::interceptor::{CaptchaInterceptor, EmptyCaptchaInterceptor, InterceptorDecision};
+use crate::interceptor::{
+    BasicTrackCaptchaInterceptor, CaptchaInterceptor, CaptchaInterceptorGroup, InterceptorDecision,
+    ParamCheckInterceptor,
+};
 use crate::protocol::{
     ApiResponse, CaptchaResponse, GenerateParam, ImageCaptchaTrack, MatchParam, captcha_type,
     response_code,
@@ -35,6 +38,8 @@ pub struct CaptchaConfig {
     pub prefix: String,
     pub default_expire: Duration,
     pub expire_by_type: HashMap<String, Duration>,
+    pub allow_legacy_percentage: bool,
+    pub allow_custom_ids: bool,
 }
 
 impl Default for CaptchaConfig {
@@ -43,6 +48,8 @@ impl Default for CaptchaConfig {
             prefix: "captcha".to_owned(),
             default_expire: Duration::from_millis(20_000),
             expire_by_type: HashMap::new(),
+            allow_legacy_percentage: false,
+            allow_custom_ids: false,
         }
     }
 }
@@ -97,6 +104,24 @@ impl CaptchaApplication {
     }
 
     fn generate_inner(&self, param: &mut GenerateParam) -> Result<ApiResponse<CaptchaResponse>> {
+        if self.config.expire_for(&param.captcha_type).is_zero() {
+            return Err(CaptchaError::InvalidParameter(
+                "captcha TTL must be positive".to_owned(),
+            ));
+        }
+        // Security policy must not be overridden by a deserialized request map.
+        if param.extra.contains_key("tolerant") {
+            return Err(CaptchaError::InvalidParameter(
+                "tolerant is a server-side validation policy, not a generation parameter"
+                    .to_owned(),
+            ));
+        }
+        if !self.config.allow_custom_ids && (param.id.is_some() || param.extra.contains_key("_id"))
+        {
+            return Err(CaptchaError::InvalidParameter(
+                "caller-supplied IDs require explicit server opt-in".to_owned(),
+            ));
+        }
         let mut context = self.interceptor.create_context();
         if let InterceptorDecision::Return(response) = self
             .interceptor
@@ -125,13 +150,6 @@ impl CaptchaApplication {
             let mut context = self.interceptor.create_context();
             self.interceptor
                 .before_wrap_image_captcha_info_with_context(&mut context, param, &mut info)?;
-            if let Some(tolerant) = param
-                .extra("tolerant")
-                .and_then(serde_json::Value::as_f64)
-                .filter(|value| value.is_finite())
-            {
-                info.tolerant = Some(tolerant as f32);
-            }
             let mut context = self.interceptor.create_context();
             self.interceptor
                 .after_generate_image_with_context(&mut context, param, &info)?;
@@ -177,6 +195,11 @@ impl CaptchaApplication {
         )
     }
 
+    /// Legacy answer-only verification. Disabled unless explicitly enabled on
+    /// the builder; it cannot establish that any pointer interaction occurred.
+    #[deprecated(
+        note = "use matching with a full track; answer-only verification requires explicit opt-in"
+    )]
     pub fn matching_percentage(&self, id: &str, percentage: f32) -> bool {
         let Ok(key) = cache_key(&self.config.prefix, id) else {
             return false;
@@ -184,6 +207,9 @@ impl CaptchaApplication {
         let Ok(Some(valid_data)) = self.cache.get_and_remove(&key) else {
             return false;
         };
+        if !self.config.allow_legacy_percentage {
+            return false;
+        }
         let Some(original) = valid_data.number(crate::validator::PERCENTAGE_KEY) else {
             return false;
         };
@@ -321,6 +347,20 @@ impl CaptchaApplicationBuilder {
         self
     }
 
+    /// Enables the deprecated, answer-only API for an explicitly trusted legacy
+    /// integration. Full track verification remains the default.
+    pub fn allow_legacy_percentage(mut self, allow: bool) -> Self {
+        self.config.allow_legacy_percentage = allow;
+        self
+    }
+
+    /// Caller-provided IDs can make POW challenges reusable. Keep disabled for
+    /// untrusted requests; an injected server-side ID generator is independent.
+    pub fn allow_custom_ids(mut self, allow: bool) -> Self {
+        self.config.allow_custom_ids = allow;
+        self
+    }
+
     pub fn add_resource(&self, captcha_type: &str, resource: Resource) -> Result<()> {
         self.resource_store.add_resource(captcha_type, resource)
     }
@@ -373,7 +413,10 @@ impl CaptchaApplicationBuilder {
         self.add_template(captcha_type::ROTATE, rotate)?;
         self.add_resource(
             "font",
-            Resource::new("embedded", format!("{base}/fonts/SIMSUN.TTC")),
+            Resource::new(
+                "embedded",
+                format!("{base}/fonts/BehaviorVerificationSerif-Regular.ttf"),
+            ),
         )?;
         Ok(())
     }
@@ -432,9 +475,12 @@ impl CaptchaApplicationBuilder {
             cache: self
                 .cache
                 .unwrap_or_else(|| Arc::new(LocalCacheStore::default())),
-            interceptor: self
-                .interceptor
-                .unwrap_or_else(|| Arc::new(EmptyCaptchaInterceptor)),
+            interceptor: self.interceptor.unwrap_or_else(|| {
+                let mut checks = CaptchaInterceptorGroup::new("default");
+                checks.add(ParamCheckInterceptor);
+                checks.add(BasicTrackCaptchaInterceptor);
+                Arc::new(checks)
+            }),
             id_generator: self
                 .id_generator
                 .unwrap_or_else(|| Arc::new(UuidCaptchaIdGenerator)),

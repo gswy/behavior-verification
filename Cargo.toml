@@ -1,11 +1,16 @@
 [package]
-name = "captcha"
-version = "0.1.0"
+name = "behavior-verification"
+version = "0.2.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Rust implementation of the tianai-captcha backend core"
-repository = "https://github.com/gswy/captcha"
+repository = "https://github.com/gswy/behavior-verification"
 license-file = "LICENSE"
 exclude = [".idea", "AGENTS.md"]
+
+[features]
+default = []
+http = ["dep:reqwest"]
 
 [dependencies]
 ab_glyph = "0.2"
@@ -14,9 +19,12 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 imageproc = "0.25"
 parking_lot = "0.12"
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", optional = true, default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }

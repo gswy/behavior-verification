@@ -5,9 +5,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(feature = "http")]
 use std::time::Duration;
+
+const MAX_RESOURCE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_limited(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_RESOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+        return Err(CaptchaError::Resource("resource exceeds 16 MiB".to_owned()));
+    }
+    Ok(bytes)
+}
 
 pub const DEFAULT_TAG: &str = "default";
 pub const ACTIVE_IMAGE: &str = "active.png";
@@ -285,7 +300,7 @@ impl ResourceProvider for FileResourceProvider {
     }
 
     fn read(&self, resource: &Resource) -> Result<Vec<u8>> {
-        Ok(fs::read(&resource.data)?)
+        read_limited(fs::File::open(&resource.data)?)
     }
 }
 
@@ -318,10 +333,10 @@ impl EmbeddedResourceProvider {
                 .to_vec(),
             )
             .with_resource(
-                "assets/cut-image/template/fonts/SIMSUN.TTC",
+                "assets/cut-image/template/fonts/BehaviorVerificationSerif-Regular.ttf",
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/assets/cut-image/template/fonts/SIMSUN.TTC"
+                    "/assets/cut-image/template/fonts/BehaviorVerificationSerif-Regular.ttf"
                 ))
                 .to_vec(),
             )
@@ -397,10 +412,15 @@ impl ResourceProvider for EmbeddedResourceProvider {
     fn read(&self, resource: &Resource) -> Result<Vec<u8>> {
         self.resources
             .get(&resource.data)
-            .map(|bytes| bytes.to_vec())
+            .map(|bytes| {
+                if bytes.len() as u64 > MAX_RESOURCE_BYTES {
+                    return Err(CaptchaError::Resource("resource exceeds 16 MiB".to_owned()));
+                }
+                Ok(bytes.to_vec())
+            })
             .ok_or_else(|| {
                 CaptchaError::Resource(format!("embedded resource not found: {}", resource.data))
-            })
+            })?
     }
 }
 
@@ -408,10 +428,12 @@ pub struct ClassPathResourceProvider {
     root: PathBuf,
 }
 
+#[cfg(feature = "http")]
 pub struct UrlResourceProvider {
     client: reqwest::blocking::Client,
 }
 
+#[cfg(feature = "http")]
 impl UrlResourceProvider {
     pub fn new(client: reqwest::blocking::Client) -> Self {
         Self { client }
@@ -428,6 +450,7 @@ impl UrlResourceProvider {
     }
 }
 
+#[cfg(feature = "http")]
 impl Default for UrlResourceProvider {
     fn default() -> Self {
         let client = reqwest::blocking::Client::builder()
@@ -438,6 +461,7 @@ impl Default for UrlResourceProvider {
     }
 }
 
+#[cfg(feature = "http")]
 impl ResourceProvider for UrlResourceProvider {
     fn name(&self) -> &str {
         "URL"
@@ -455,13 +479,20 @@ impl ResourceProvider for UrlResourceProvider {
             .client
             .get(&resource.data)
             .send()
-            .map_err(|error| CaptchaError::Resource(format!("URL request failed: {error}")))?
+            .map_err(|error| {
+                CaptchaError::Resource(format!("URL request failed: {}", error.without_url()))
+            })?
             .error_for_status()
-            .map_err(|error| CaptchaError::Resource(format!("URL request failed: {error}")))?;
-        response
-            .bytes()
-            .map(|bytes| bytes.to_vec())
-            .map_err(|error| CaptchaError::Resource(format!("URL body read failed: {error}")))
+            .map_err(|error| {
+                CaptchaError::Resource(format!("URL request failed: {}", error.without_url()))
+            })?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_RESOURCE_BYTES)
+        {
+            return Err(CaptchaError::Resource("resource exceeds 16 MiB".to_owned()));
+        }
+        read_limited(response)
     }
 }
 
@@ -470,13 +501,21 @@ impl ClassPathResourceProvider {
         Self { root: root.into() }
     }
 
-    fn path(&self, resource: &Resource) -> PathBuf {
+    fn path(&self, resource: &Resource) -> Result<PathBuf> {
+        let root = self.root.canonicalize()?;
         let direct = Path::new(&resource.data);
-        if direct.is_absolute() || direct.exists() {
-            return direct.to_path_buf();
+        let path = if direct.is_absolute() {
+            direct.to_path_buf()
+        } else {
+            root.join(direct)
         }
-        self.root
-            .join(resource.data.strip_prefix('/').unwrap_or(&resource.data))
+        .canonicalize()?;
+        if !path.starts_with(root) {
+            return Err(CaptchaError::Resource(
+                "classpath resource escapes configured root".to_owned(),
+            ));
+        }
+        Ok(path)
     }
 }
 
@@ -499,14 +538,7 @@ impl ResourceProvider for ClassPathResourceProvider {
     }
 
     fn read(&self, resource: &Resource) -> Result<Vec<u8>> {
-        let path = self.path(resource);
-        if path.exists() {
-            return Ok(fs::read(path)?);
-        }
-        Err(CaptchaError::Resource(format!(
-            "classpath resource not found: {}",
-            resource.data
-        )))
+        read_limited(fs::File::open(self.path(resource)?)?)
     }
 }
 
@@ -522,7 +554,6 @@ impl ResourceProviders {
                 Arc::new(FileResourceProvider),
                 Arc::new(EmbeddedResourceProvider::default()),
                 Arc::new(ClassPathResourceProvider::default()),
-                Arc::new(UrlResourceProvider::default()),
             ],
         }
     }

@@ -661,6 +661,20 @@ impl CaptchaInterceptor for ParamCheckInterceptor {
 }
 
 fn validate_track_fields(track: &ImageCaptchaTrack) -> Result<()> {
+    if let Some(error) = crate::validator::SimpleImageCaptchaValidator::validate_track_shape(track)
+    {
+        return Err(crate::error::CaptchaError::InvalidParameter(error.msg));
+    }
+    if let (Some(start), Some(stop)) = (track.start_time, track.stop_time)
+        && (start < 0
+            || stop
+                .checked_sub(start)
+                .is_none_or(|duration| !(0..=60_000).contains(&duration)))
+    {
+        return Err(crate::error::CaptchaError::InvalidParameter(
+            "invalid track time range".to_owned(),
+        ));
+    }
     if track.bg_image_width.is_none() {
         return Err(crate::error::CaptchaError::InvalidParameter(
             "bgImageWidth must not be null".to_owned(),
